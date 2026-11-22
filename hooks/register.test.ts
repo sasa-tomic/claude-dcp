@@ -545,14 +545,20 @@ describe('turn.complete', () => {
     expect(seen.patches.length).toBeGreaterThan(0)
   })
 
-  test('patches only what the compaction wrote, leaving what the session appended after it alone', async ($, on) => {
+  test('repairs a row the session appended after the compaction too, and leaves one that needs no repair as written', async ($, on) => {
     const t = conversation()
     t.call('Bash', { command: 'pwd' }, { ref: 'm0004', output: 'here' })
+    const oldId = t.rows.find(r => r.type === 'assistant')!.message.id
     const later = new Transcript()
-    later.text('written after the compaction', t.rows.find(r => r.type === 'assistant')!.message.id) // shares an old id: not the repair's to fix
+    later.text('shares an old id', oldId)
+    later.text('a new reply', 'msg_later_0000000000000000000')
+    later.rows.forEach((r, i) => Object.assign(r, { uuid: `z00${i}`, parentUuid: i === 0 ? null : `z00${i - 1}` }))
     const { transcript } = await queued($, on, () => t.rows, { appended: later.rows })
     await complete($)
-    expect(transcript().at(-1)).toEqual(later.rows[0])
+    const [shared, fresh] = transcript().slice(-2)
+    expect(shared.message.id).not.toBe(oldId)
+    expect({ ...shared, message: { ...shared.message, id: oldId } }).toEqual(later.rows[0])
+    expect(fresh).toEqual(later.rows[1])
   })
 
   test('a transcript the repair cannot patch fails loudly, after the queue went with the compaction that applied it', async ($, on) => {

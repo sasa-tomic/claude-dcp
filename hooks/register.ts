@@ -436,8 +436,9 @@ async function applyQueued($: Dollar, config: Config, state: State, forced: bool
   return delta
 }
 
-/** Repairs the rows the compaction wrote after byte `size` of the transcript (see repairPatches), once its `messages` are all there:
-    those from its boundary to its last message, not what the session appended after them meanwhile. Returns how many rows that is. */
+/** Repairs the rows after the compaction's boundary, written after byte `size` of the transcript (see repairPatches), once its
+    `messages` are all there; a row the session appended after them is repaired too, as a restart would load it after the boundary.
+    Returns how many rows the compaction wrote: the boundary's to its last message. */
 async function repairTranscript($: Dollar, path: string, size: number, messages: number): Promise<number> {
   const { lines, start, end } = await (async () => {
     for (let attempt = 1; ; attempt++) {
@@ -455,13 +456,13 @@ async function repairTranscript($: Dollar, path: string, size: number, messages:
   const earlier = all.slice(0, all.findIndex(r => r.uuid === boundary))
   if (earlier.length === all.length) throw new Error(`${path} lost the compaction boundary ${boundary} while it was read`)
   const before = { uuids: new Set(earlier.map(r => r.uuid).filter(Boolean)), ids: new Set(earlier.flatMap(r => (r.type === 'assistant' && r.message?.id ? [r.message.id] : []))) }
-  const written = lines.slice(start + 1, end)
-  const fixed = [...written]
-  for (const { line, at, text } of repairPatches(written, before, () => crypto.randomUUID().replaceAll('-', ''))) fixed[line] = fixed[line].slice(0, at) + text + fixed[line].slice(at + text.length)
+  const after = lines.slice(start + 1)
+  const fixed = [...after]
+  for (const { line, at, text } of repairPatches(after, before, () => crypto.randomUUID().replaceAll('-', ''))) fixed[line] = fixed[line].slice(0, at) + text + fixed[line].slice(at + text.length)
   const offset = size + lines.slice(0, start + 1).reduce((n, line) => n + utf8Length(line) + 1, 0)
-  await patchTranscript($, path, offset, written, fixed)
+  await patchTranscript($, path, offset, after, fixed)
 
-  return written.filter(line => !line.startsWith(API_REQUEST)).length
+  return lines.slice(start + 1, end).filter(line => !line.startsWith(API_REQUEST)).length
 }
 
 /** Whether the turn should stop before its next request so the queued compressions apply now: the compaction pays.
