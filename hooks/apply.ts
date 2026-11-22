@@ -115,18 +115,21 @@ function compressRows(rows: readonly Row[], idx: Index, plans: readonly Plan[], 
   }
 
   // A range keeps the rows it cannot remove (an environment attachment on a `cd`) on one line after its summary, and every row pointing at a
-  // removed one continues from the last of them: left on a branch of its own, a kept row is a leaf Claude Code may resume instead of the turn
-  // that followed the range (2026-11-22: a fork resumed without the answer after the range).
+  // removed or kept one continues from the last of them: left on a branch of its own, a kept row is a leaf Claude Code may resume instead of
+  // the turn that followed the range (2026-11-22: a fork resumed without the answer after the range).
   const relink = new Map<number, string>()
   ordered.forEach(plan => {
     const first = firstOf.get(plan)!
+    const kept: number[] = []
     let tail = summaryAt.get(first)!.uuid
     for (let i = first; i <= plan.e; i++)
       if (!removed.has(i) && typeof rows[i].uuid === 'string') {
         relink.set(i, tail)
         tail = rows[i].uuid
+        kept.push(i)
       }
     for (let i = plan.s; i <= plan.e; i++) if (removed.has(i) && redirect.get(rows[i].uuid) === summaryAt.get(first)!.uuid) redirect.set(rows[i].uuid, tail)
+    for (const i of kept.slice(0, -1)) redirect.set(rows[i].uuid, tail)
   })
   const resolve = (uuid: string | null): string | null => {
     let current = uuid

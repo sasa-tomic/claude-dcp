@@ -75,18 +75,25 @@ describe('applyCompression', () => {
     const t = new Transcript()
     t.prompt('question', 'm0001') // 0 u1, 1 tag u2
     t.call('Bash', { command: 'a' }, { ref: 'm0002' }) // 2 use u3, 3 result u4, 4 tag u5
-    t.rows.push({ type: 'attachment', uuid: 'env', parentUuid: 'u5', sessionId: 's1', attachment: { type: 'environment' } }) // 5, as written on a cd
+    const kept = (uuid: string, parentUuid: string) => t.rows.push({ type: 'attachment', uuid, parentUuid, sessionId: 's1', attachment: { type: 'environment' } }) // as written on a cd
+    kept('k1', 'u5') // 5
     t.call('Bash', { command: 'b' }, { ref: 'm0003' }) // 6 use, 7 result, 8 tag
-    t.rows[6].parentUuid = 'env'
-    t.text('the answer') // 9, child of the tag
-    t.rows.push({ type: 'last-prompt', lastPrompt: 'question', leafUuid: 'env', sessionId: 's1' }) // a resume checkpoint on the kept row
+    t.rows[6].parentUuid = 'k1'
+    kept('k2', t.rows[8].uuid) // 9
+    t.call('Bash', { command: 'c' }, { ref: 'm0004' }) // 10 use, 11 result, 12 tag
+    t.rows[10].parentUuid = 'k2'
+    t.text('the answer') // 13
+    const answer = t.rows[13].uuid
+    t.rows[13].parentUuid = 'k1' // the source already branches at the first kept row
+    t.rows.push({ type: 'last-prompt', lastPrompt: 'question', leafUuid: 'k1', sessionId: 's1' }) // a resume checkpoint on a kept row
     const idx = indexRows(t.rows)
-    const out = applyCompression(t.rows, idx, [plan(2, idx.units.get('m0003')!.end, 'S')], ctx)
+    const out = applyCompression(t.rows, idx, [plan(2, idx.units.get('m0004')!.end, 'S')], ctx)
     const parent = new Map(out.map(r => [r.uuid, r.parentUuid]))
     const chain = (leaf: string) => { const c: string[] = []; for (let u: string | null = leaf; u; u = parent.get(u) ?? null) c.push(u); return c }
-    const answer = out.find(r => r.type === 'assistant')!.uuid
-    expect(chain(answer)).toEqual([answer, 'env', summaryOf(out).uuid, 'u2', 'u1'])
-    expect(out.filter(r => r.parentUuid === 'env' || r.parentUuid === summaryOf(out).uuid).length).toBe(2) // no sibling branch
+    expect(chain(answer)).toEqual([answer, 'k2', 'k1', summaryOf(out).uuid, 'u2', 'u1'])
+    const parents = new Set(out.map(r => r.parentUuid))
+    expect(out.filter(r => typeof r.uuid === 'string' && !parents.has(r.uuid)).map(r => r.uuid)).toEqual([answer]) // the only leaf
+    expect(out.find(r => r.type === 'last-prompt')!.leafUuid).toBe('k2')
   })
 
   test('removes tool calls with their results and the removed prompts\' tag rows together, leaving no orphan', () => {
