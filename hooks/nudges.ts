@@ -83,17 +83,14 @@ export function blockReport(blocks: ReadonlyMap<number, Block>, scale: number): 
   const ids = [...blocks.keys()].sort((a, b) => a - b)
   const head = `Compressed blocks: ${ids.length} (${ids.length > 0 ? ids.map(blockRef).join(', ') : 'none'})`
   if (ids.length === 0) return head
-  const sizes = ids.map(id => ({ id, tokens: tokensOf(blocks.get(id)!.summary.length, scale) })).sort((a, b) => b.tokens - a.tokens)
+  const sizes = ids.map(id => ({ id, tokens: tokensOf(blocks.get(id)!.text.length, scale) })).sort((a, b) => b.tokens - a.tokens)
   const listed = sizes.slice(0, LISTED_BLOCKS).map(({ id, tokens }) => `  - ${blockRef(id)}: ${approxTokens(tokens)}`)
   if (sizes.length > LISTED_BLOCKS) listed.push(`  - ... +${sizes.length - LISTED_BLOCKS} smaller`)
   return [
     head,
-    `Block summaries cost tokens too: ${approxTokens(sizes.reduce((sum, b) => sum + b.tokens, 0))} in total. Largest:`,
+    `Blocks cost tokens too, in what they keep verbatim: ${approxTokens(sizes.reduce((sum, b) => sum + b.tokens, 0))} in total. Largest:`,
     ...listed,
-    'In order of preference:',
-    '1. Drop ranges you no longer need. A range removes their raw text and tool outputs entirely.',
-    `2. Merge blocks only if they must live to the end of the session: compress a range over them (e.g. ${blockRef(1)}..${blockRef(8)}) with one denser summary. Merging is lossy and permanent; user messages stay verbatim.`,
-    '3. Leave anything uncertain alone.',
+    `A range over blocks (e.g. ${blockRef(1)}..${blockRef(8)}) merges them: their user messages stay verbatim, model messages no longer recent leave.`,
   ].join('\n')
 }
 

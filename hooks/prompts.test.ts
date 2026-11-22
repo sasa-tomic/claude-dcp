@@ -8,10 +8,10 @@ describe('systemPrompt', () => {
   test('names the tool, marks injected tags as metadata, and lists protected tools last', () => {
     const text = systemPrompt(TOOL, ['Task', 'Skill'], true)
     expect(text).toContain(`${TOOL} is your only context tool`)
-    expect(text).toContain('COMPRESS a range once')
-    expect(text).toContain('DO NOT COMPRESS what the next steps need')
+    expect(text).toContain('DROP a range once nothing in it is needed for the upcoming tasks')
+    expect(text).toContain('KEEP every message the upcoming tasks need')
     expect(text).toContain('<dcp-message-id> tags')
-    expect(text.endsWith('The outputs of `Task`, `Skill` survive compression; leave them out of summaries.')).toBe(true)
+    expect(text.endsWith('The outputs of `Task`, `Skill` survive compression.')).toBe(true)
     expect(text).not.toMatch(/\n\n\n/)
   })
 
@@ -23,7 +23,7 @@ describe('systemPrompt', () => {
 
   test('says small compressions wait until they pay for their cache rewrite, and says nothing about subagents', () => {
     const text = systemPrompt(TOOL, [], false)
-    expect(text).toContain('Small compressions stay queued until together they are worth the cache rewrite that applying them causes.')
+    expect(text).toContain('Small drops stay queued until together they are worth the cache rewrite that applying them causes.')
     expect(text).not.toMatch(/subagent/i)
   })
 
@@ -31,11 +31,10 @@ describe('systemPrompt', () => {
     expect(systemPrompt(TOOL, [], false)).not.toContain('survive compression')
   })
 
-  test('with memory on, asks to save what later sessions need to memory before each call and to keep only the active tasks', () => {
+  test('with memory on, asks to save what later sessions need to memory before each call', () => {
     const text = systemPrompt(TOOL, [], true)
     expect(text).toContain(`Before every ${TOOL} call, including those reminders ask for, save densely to memory`)
     expect(text).toContain('(see the Memory section)')
-    expect(text).toContain('Summaries then keep only what the active tasks need.')
   })
 
   test('with memory off, asks for no memory writes', () => {
@@ -44,19 +43,19 @@ describe('systemPrompt', () => {
 })
 
 describe('toolDescription', () => {
-  test('carries the id grammar, the block rewrite rule, save and drop, with the tool name', () => {
+  test('carries the id grammar, how blocks merge, save and drop, with the tool name', () => {
     const text = toolDescription(TOOL)
     expect(text).toContain('mNNNN for a message and bN for an earlier compressed block')
-    expect(text).toContain('your summary replaces theirs')
+    expect(text).toContain('is carried over into the range')
     expect(text).toContain('save: IDs of tool outputs')
     expect(text).toContain('drop: once the conversation keeps more than 30 user messages')
     expect(text).toContain(`one ${TOOL} call`)
   })
 
-  test('says a range without a summary is dropped, and when to leave the summary out', () => {
+  test('asks for ids only and to keep what the upcoming tasks need outside every range', () => {
     const text = toolDescription(TOOL)
-    expect(text).toContain('Leave summary out to drop a dead range')
-    expect(text).toContain('nothing in it is needed again')
+    expect(text).toContain('You write IDs only, never content')
+    expect(text).toContain('a message the upcoming tasks need must stay outside every range')
   })
 })
 
@@ -95,10 +94,10 @@ describe('continuePrompt', () => {
 })
 
 describe('prunePrompt', () => {
-  test('asks for one dense compress call and a one-word answer, naming the tool', () => {
+  test('asks for one dropping compress call and a one-word answer, naming the tool', () => {
     const text = prunePrompt(TOOL, '')
     expect(text).toContain(`one ${TOOL} call`)
-    expect(text).toContain('dense summaries')
+    expect(text).toContain('Keep every message the upcoming tasks need.')
     expect(text.endsWith(`${AFTER_CALL}\n</dcp-system-reminder>`)).toBe(true)
     expect(text).not.toContain('Focus')
   })

@@ -2,24 +2,24 @@ import { parseRef } from './ids'
 import { type Block, type Index, KEPT_USER_HEAD, SYNTHETIC_MODEL, type Unit, assistantText, blockText, isQueuedCommand, promptText } from './model'
 import { isProtected } from './protected'
 import type { Row } from './rows'
-import { PRUNED_COMPRESS_SUMMARY } from './strategies'
 
-/** A range to compress; without `summary` it is dropped, its block holding only what is kept verbatim. */
-export type Entry = { startId: string; endId: string; summary?: string; save?: string[]; drop?: string[] }
-export type CompressArgs = { topic: string; content: Entry[] }
+/** A range to drop: its block holds only what is kept verbatim. The model names ids only; it never writes the content. */
+export type Entry = { startId: string; endId: string; save?: string[]; drop?: string[] }
+export type CompressArgs = { content: Entry[] }
 export type CompressConfig = {
   protectedTools: readonly string[]
   protectedFilePatterns: readonly string[]
 }
-/** A validated range: rows `s..e` (inclusive, widened to whole messages and whole tool calls) become `finalSummary`. */
+/** A validated range: rows `s..e` (inclusive, widened to whole messages and whole tool calls) become a block holding `kept`. */
 export type Plan = {
   index: number
   entry: Entry
   s: number
   e: number
   messageCount: number
-  finalSummary: string
-  /** The blocks inside the range, whose summaries `finalSummary` replaces. */
+  /** What the block keeps verbatim, empty for nothing. */
+  kept: string
+  /** The blocks inside the range, which its block replaces. */
   consumedBlockIds: number[]
   /** Tool outputs the model chose to keep out of the context, written to `path` at the compaction. */
   saves: { path: string; text: string }[]
@@ -55,7 +55,7 @@ const BLOCK_HEAD = /^\s*\[Compressed conversation(?: section)?(?: b\d+)?\]\s*/i
 const BLOCK_TAIL = /\s*<dcp-message-id>b\d+<\/dcp-message-id>\s*$/i
 
 const bullets = (issues: string[]) => (issues.length === 1 ? issues[0] : issues.map(issue => `- ${issue}`).join('\n'))
-const unwrap = (summary: string) => summary.replace(BLOCK_HEAD, '').replace(BLOCK_TAIL, '').trim()
+const unwrap = (text: string) => text.replace(BLOCK_HEAD, '').replace(BLOCK_TAIL, '').trim()
 const item = (head: string, body: string) => `${head}\n${body.replace(HEAD_LINE, '\\$&')}`
 const ESCAPED_HEAD_LINE = new RegExp(`^\\\\(?=${ITEM_HEAD})`, 'gm')
 /** A kept item's text as it was said: without its head, its escaped head lines restored. */
@@ -72,9 +72,9 @@ function keptItem(text: string, row: number): Kept {
   return { kind: 'user', row, text, ref }
 }
 
-/** The items a block's summary carries verbatim, at the block's row: those after its first KEPT_HEADER line; a block without one carries none. */
-export function keptOf(summary: string, row: number): Kept[] {
-  const part = unwrap(summary).split(KEPT_SPLIT).slice(1).join(KEPT_HEADER).trim()
+/** The items a block carries verbatim, at the block's row: those after its first KEPT_HEADER line; a block without one carries none. */
+export function keptOf(text: string, row: number): Kept[] {
+  const part = unwrap(text).split(KEPT_SPLIT).slice(1).join(KEPT_HEADER).trim()
   return part
     .split(ITEM_SPLIT)
     .map(text => text.trim())
@@ -88,16 +88,15 @@ export function humanText(row: Row): string | null {
   return row.origin?.kind === 'human' ? promptText(row) : null
 }
 
+const ENTRY_FIELDS = ['startId', 'endId', 'save', 'drop']
+
 function checkArgs(args: CompressArgs): void {
-  if (typeof args.topic !== 'string' || args.topic.trim() === '') throw new PlanError('topic must be a non-empty string')
   if (!Array.isArray(args.content) || args.content.length === 0) throw new PlanError('content must be a non-empty array')
   args.content.forEach((entry, i) => {
     for (const field of ['startId', 'endId'] as const)
       if (typeof entry?.[field] !== 'string' || entry[field].trim() === '') throw new PlanError(`content[${i}].${field} must be a non-empty string`)
-    if (entry.summary === undefined) return
-    if (typeof entry.summary !== 'string' || entry.summary.trim() === '') throw new PlanError(`content[${i}].summary must be a non-empty string when given; leave it out to drop the range`)
-    if (entry.summary.includes(KEPT_HEADER)) throw new PlanError(`content[${i}].summary must not contain ${KEPT_HEADER}: the environment adds that part`)
-    if (entry.summary.includes(PRUNED_COMPRESS_SUMMARY)) throw new PlanError(`content[${i}].summary must not contain ${PRUNED_COMPRESS_SUMMARY}: that marks a pruned earlier call; write the summary of this range`)
+    const unknown = Object.keys(entry).filter(key => !ENTRY_FIELDS.includes(key))
+    if (unknown.length > 0) throw new PlanError(`content[${i}] has unknown field${unknown.length === 1 ? '' : 's'} ${unknown.join(', ')}: a range names ids only (${ENTRY_FIELDS.join(', ')})`)
     if (entry.save !== undefined && (!Array.isArray(entry.save) || !entry.save.every(ref => typeof ref === 'string'))) throw new PlanError(`content[${i}].save must be an array of tool-output IDs`)
     if (entry.drop !== undefined && (!Array.isArray(entry.drop) || !entry.drop.every(ref => typeof ref === 'string'))) throw new PlanError(`content[${i}].drop must be an array of user-message IDs`)
   })
@@ -165,7 +164,7 @@ export type Queued = { entry: Entry; s: number; e: number }
 const span = (q: { entry: Entry }) => `${q.entry.startId}..${q.entry.endId}`
 
 /** Folds a call's ranges into those queued by earlier calls and not yet applied: a range inside a queued one adds nothing, a range
-    covering queued ones (or the same rows, with a new summary) replaces them, and a partial overlap is refused. `notes` tells the model what was skipped or replaced. */
+    covering queued ones (or the same rows) replaces them, and a partial overlap is refused. `notes` tells the model what was skipped or replaced. */
 export function mergeQueue(queued: readonly Queued[], fresh: readonly Span[]): { queue: Queued[]; notes: string[] } {
   let queue = [...queued]
   const notes: string[] = []
@@ -216,7 +215,7 @@ function conversation(rows: readonly Row[], idx: Index): Kept[] {
   const typedRef = new Map([...idx.units].filter(([ref, unit]) => ref.startsWith('m') && !unit.call).map(([ref, unit]) => [unit.start, ref]))
   rows.forEach((row, i) => {
     const block = blocks.get(i)
-    if (block) return items.push(...keptOf(block.summary, block.row))
+    if (block) return items.push(...keptOf(block.text, block.row))
     const typed = humanText(row)
     if (typed !== null) {
       const ref = typedRef.get(i)
@@ -289,12 +288,8 @@ export function planCompression(rows: readonly Row[], idx: Index, args: Compress
 
   return located.map(({ index, entry, s, e }) => {
     const inside = new Map([...idx.blocks].filter(([, b]) => b.row >= s && b.row <= e).sort((a, b) => a[1].row - b[1].row))
-    const summary = entry.summary?.trim() ?? ''
-    const cited = [...inside.keys()].filter(id => new RegExp(`\\(b${id}\\)`).test(summary))
-    if (cited.length > 0) throw new PlanError(`content[${index}].summary cites ${cited.map(id => `(b${id})`).join(', ')}, which this range replaces: write what is still needed of them instead`)
     const saved = savesOf(idx, entry, index, s, e, config, outputsDir)
     const kept = keptItems(all, recent, idx, s, e, config, saved, dropsOf(all, entry, index, s, e))
-    const finalSummary = [...(summary ? [summary] : []), ...(kept.length > 0 ? [`${KEPT_HEADER}\n${kept.join('\n\n')}`] : [])].join('\n\n')
-    return { index, entry, s, e, messageCount: countMessages(rows, s, e), finalSummary, consumedBlockIds: [...inside.keys()], saves: saved.map(({ call, path }) => ({ path, text: call.resultText })) }
+    return { index, entry, s, e, messageCount: countMessages(rows, s, e), kept: kept.length > 0 ? `${KEPT_HEADER}\n${kept.join('\n\n')}` : '', consumedBlockIds: [...inside.keys()], saves: saved.map(({ call, path }) => ({ path, text: call.resultText })) }
   })
 }

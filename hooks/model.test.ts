@@ -15,7 +15,7 @@ describe('indexRows', () => {
     expect(idx.units.get('b1')).toEqual({ start: 2, end: 2 })
     expect(idx.units.get('m0002')).toMatchObject({ start: 4, end: 6, call: { name: 'Read' } })
     expect(idx.blocks.get(1)).toMatchObject({ row: 2 })
-    expect(idx.blocks.get(1)!.summary).toContain('old summary')
+    expect(idx.blocks.get(1)!.text).toContain('old summary')
     expect(idx.maxMessageRef).toBe(2)
     expect(idx.maxBlockId).toBe(1)
   })

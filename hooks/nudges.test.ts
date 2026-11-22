@@ -110,16 +110,16 @@ describe('reports', () => {
     expect(blockReport(new Map(), 0.25)).toBe('Compressed blocks: 0 (none)')
   })
 
-  test('block report lists the largest blocks, their total and the order of preference', () => {
-    const blocks = new Map(Array.from({ length: 10 }, (_, i) => [i + 1, { row: i, summary: 'x'.repeat((i + 1) * 4000) }] as const))
+  test('block report lists the largest blocks, their total and how merging works', () => {
+    const blocks = new Map(Array.from({ length: 10 }, (_, i) => [i + 1, { row: i, text: 'x'.repeat((i + 1) * 4000) }] as const))
     const text = blockReport(blocks, 0.25)
     expect(text).toContain('Compressed blocks: 10 (b1, b2, b3, b4, b5, b6, b7, b8, b9, b10)')
     expect(text).toContain('  - b10: ~10.0k\n  - b9: ~9.0k')
     expect(text).toContain('  - ... +2 smaller')
     expect(text).toContain('~55.0k in total')
-    expect(text).toContain('1. Drop ranges you no longer need.')
+    expect(text).toContain('A range over blocks (e.g. b1..b8) merges them')
     expect(text).toContain('(e.g. b1..b8)')
-    expect(text).toContain('Merging is lossy and permanent; user messages stay verbatim.')
+    expect(text).toContain('merges them: their user messages stay verbatim')
   })
 
   test('history report lists each user turn as a ready range with its size, prompt and tools, then the largest messages', () => {
@@ -171,7 +171,7 @@ describe('reports', () => {
   })
 
   test('sizes follow the measured rate', () => {
-    const blocks = new Map([[1, { row: 0, summary: 'x'.repeat(4000) }]])
+    const blocks = new Map([[1, { row: 0, text: 'x'.repeat(4000) }]])
     expect(blockReport(blocks, 0.5)).toContain('  - b1: ~2.0k')
     const t = new Transcript()
     t.prompt('small', 'm0001')

@@ -1,20 +1,20 @@
 import { describe, expect, test } from 'claude-code/testing'
 import type { SessionMessage } from 'claude-code'
 
-import { compactionMessages, freshMessageId, planCompaction, repairPatches, wrapCompressedSummary } from './apply'
+import { compactionMessages, freshMessageId, planCompaction, repairPatches, wrapBlock } from './apply'
 import { type Plan } from './compress'
 import { tagLine } from './ids'
 import { indexRows } from './model'
 import type { Row } from './rows'
 import { Transcript } from './rows.fixture'
 
-const plan = (s: number, e: number, finalSummary: string): Plan => ({ index: 0, entry: { startId: 'x', endId: 'y', summary: finalSummary }, s, e, messageCount: 0, finalSummary, consumedBlockIds: [], saves: [] })
+const plan = (s: number, e: number, kept: string): Plan => ({ index: 0, entry: { startId: 'x', endId: 'y' }, s, e, messageCount: 0, kept, consumedBlockIds: [], saves: [] })
 const tag = (ref: string) => tagLine(ref).trim()
 
-describe('wrapCompressedSummary', () => {
+describe('wrapBlock', () => {
   test('puts the header first and the block tag last', () => {
-    expect(wrapCompressedSummary(3, '  body ')).toBe(`[Compressed conversation section]\nbody\n\n${tagLine('b3')}`)
-    expect(wrapCompressedSummary(3, '')).toBe(`[Compressed conversation section]\n${tagLine('b3')}`)
+    expect(wrapBlock(3, '  body ')).toBe(`[Compressed conversation section]\nbody\n\n${tagLine('b3')}`)
+    expect(wrapBlock(3, '')).toBe(`[Compressed conversation section]\n${tagLine('b3')}`)
   })
 })
 
@@ -28,11 +28,11 @@ describe('planCompaction', () => {
     return t
   }
 
-  test('puts the summary in place of the first message of a range and drops its other messages; the rest stays as Claude Code has it', () => {
+  test('puts the block in place of the first message of a range and drops its other messages; the rest stays as Claude Code has it', () => {
     const { rows } = session()
     const c = planCompaction(rows, rows, [plan(2, 6, 'SUMMARY')], 5)
     expect([...c.fates]).toEqual([
-      [2, [{ role: 'user', text: wrapCompressedSummary(5, 'SUMMARY'), toolUses: [] }]],
+      [2, [{ role: 'user', text: wrapBlock(5, 'SUMMARY'), toolUses: [] }]],
       [4, []],
       [5, []],
     ])
@@ -43,8 +43,8 @@ describe('planCompaction', () => {
   test('numbers blocks in range order whatever the plans\' order', () => {
     const { rows } = session()
     const c = planCompaction(rows, rows, [plan(7, 8, 'second'), plan(0, 1, 'first')], 1)
-    expect(c.fates.get(0)![0].text).toBe(wrapCompressedSummary(1, 'first'))
-    expect(c.fates.get(7)![0].text).toBe(wrapCompressedSummary(2, 'second'))
+    expect(c.fates.get(0)![0].text).toBe(wrapBlock(1, 'first'))
+    expect(c.fates.get(7)![0].text).toBe(wrapBlock(2, 'second'))
   })
 
   test('builds anew a tool result a strategy changed, its id moved from the attachment Claude Code would drop into its text', () => {
@@ -84,11 +84,11 @@ describe('planCompaction', () => {
     t.queued('also this', 'human', 'm0003') // 5 queued, 6 tag
     t.text('done') // 7
     const c = planCompaction(t.rows, t.rows, [plan(2, 4, 'S')], 1)
-    expect(c.fates.get(2)).toEqual([{ role: 'user', text: wrapCompressedSummary(1, 'S'), toolUses: [] }])
+    expect(c.fates.get(2)).toEqual([{ role: 'user', text: wrapBlock(1, 'S'), toolUses: [] }])
     expect(c.fates.get(3)).toEqual([{ role: 'user', text: `also this\n${tag('m0003')}`, toolUses: [] }])
   })
 
-  test('puts the summary of a range of attachments alone after the message that owns them, built anew without their id', () => {
+  test('puts the block of a range of attachments alone after the message that owns them, built anew without their id', () => {
     const t = new Transcript()
     t.prompt('go', 'm0001') // 0, 1
     t.call('Bash', { command: 'x' }, { ref: 'm0002' }) // 2 use, 3 result, 4 tag
@@ -98,7 +98,7 @@ describe('planCompaction', () => {
     const c = planCompaction(t.rows, t.rows, [plan(idx.units.get('m0003')!.start, 6, 'S')], 1)
     expect(c.fates.get(3)).toEqual([
       { role: 'user', text: tag('m0002'), toolUses: [], toolResults: [{ tool_use_id: 'toolu_3', text: 'ok', isError: false }] },
-      { role: 'user', text: wrapCompressedSummary(1, 'S'), toolUses: [] },
+      { role: 'user', text: wrapBlock(1, 'S'), toolUses: [] },
     ])
     expect(c.fates.has(7)).toBe(false)
   })
@@ -118,11 +118,11 @@ describe('compactionMessages', () => {
     return t
   })()
   const messages: SessionMessage[] = rows.flatMap(r => (r.type === 'user' ? [{ role: 'user' as const, text: r.message.content, toolUses: [], handle: r.uuid }] : []))
-  const summary: SessionMessage = { role: 'user', text: 'S', toolUses: [] }
-  const compaction = { fates: new Map([[2, [summary]]]), rows: [], firstChanged: 2 }
+  const block: SessionMessage = { role: 'user', text: 'S', toolUses: [] }
+  const compaction = { fates: new Map([[2, [block]]]), rows: [], firstChanged: 2 }
 
   test('hands back every message as the plan has it, the rest with its handle', () => {
-    expect(compactionMessages(messages, rows, compaction)).toEqual([messages[0], summary, messages[2]])
+    expect(compactionMessages(messages, rows, compaction)).toEqual([messages[0], block, messages[2]])
   })
 
   test('refuses a list cut at its start, a message it does not know and a planned message missing from it', () => {

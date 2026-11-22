@@ -4,9 +4,9 @@ import { tagLine } from './ids'
 import { COMPRESSED_BLOCK_HEADER, assistantText, blockText, isQueuedCommand, tagOf } from './model'
 import type { Row } from './rows'
 
-export function wrapCompressedSummary(blockId: number, summary: string): string {
+export function wrapBlock(blockId: number, kept: string): string {
   const footer = tagLine(`b${blockId}`)
-  const body = summary.trim()
+  const body = kept.trim()
   return body.length === 0 ? `${COMPRESSED_BLOCK_HEADER}\n${footer}` : `${COMPRESSED_BLOCK_HEADER}\n${body}\n\n${footer}`
 }
 
@@ -44,7 +44,7 @@ function built(edited: readonly Row[], group: readonly number[]): SessionMessage
     instructions and tool listings Claude Code supplies) are state the model still needs. */
 const isRemovable = (row: Row) => tagOf(row) !== null || isQueuedCommand(row) || row.attachment?.type === 'total_tokens_reminder'
 
-/** The compaction of `rows` that replaces each plan's range with its summary (a block numbered from `nextBlockId` in range order) and
+/** The compaction of `rows` that replaces each plan's range with a block (numbered from `nextBlockId` in range order) and
     builds anew each message whose rows, or rows it owns, `edited` (the rows with the strategies applied, same length) changed or a
     range removes. Claude Code drops every attachment of a message it does not keep, so what they said is carried: a message the user
     sent while a turn ran becomes a message of its own, an id tag ends the text of the message before it, any other attachment the
@@ -58,15 +58,15 @@ export function planCompaction(rows: readonly Row[], edited: readonly Row[], pla
     .sort((a, b) => a.s - b.s)
     .forEach((plan, k) => {
       const messages = rows.flatMap((row, i) => (i >= plan.s && i <= plan.e && isMessage(row) ? [i] : []))
-      const summary: SessionMessage = { role: 'user', text: wrapCompressedSummary(nextBlockId + k, plan.finalSummary), toolUses: [] }
+      const block: SessionMessage = { role: 'user', text: wrapBlock(nextBlockId + k, plan.kept), toolUses: [] }
       if (messages.length > 0) {
-        fates.set(messages[0], [summary])
+        fates.set(messages[0], [block])
         for (const i of messages.slice(1)) fates.set(i, [])
         return
       }
-      // a range of attachments alone (a task notification the turn took in): its summary stands where it starts
+      // a range of attachments alone (a task notification the turn took in): its block stands where it starts
       if (owner[plan.s] < 0) throw new Error(`range ${plan.entry.startId}..${plan.entry.endId} (rows ${plan.s}..${plan.e}) holds no message and follows none`)
-      following.set(plan.s, summary)
+      following.set(plan.s, block)
     })
   const changed = new Set(rows.flatMap((row, i) => ((edited[i] !== row || inRange(i)) && owner[i] >= 0 && !fates.has(owner[i]) ? [owner[i]] : [])))
   for (const m of [...changed].sort((a, b) => a - b)) {

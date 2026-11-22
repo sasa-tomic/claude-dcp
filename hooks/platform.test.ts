@@ -8,7 +8,7 @@ describe('on Windows', () => {
   async function compact($: any, on: any, extra = {}) {
     const w = world(on, { tokens: 100, rows: () => conversation().rows, env: WINDOWS, saved: true, ...extra })
     await start($)
-    await compress($, [{ startId: 'm0002', endId: 'm0003', summary: 'GOAL: did the thing' }])
+    await compress($, [{ startId: 'm0002', endId: 'm0003' }])
     await complete($)
 
     return w

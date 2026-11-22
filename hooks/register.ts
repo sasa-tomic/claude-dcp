@@ -5,10 +5,10 @@ import { API_REQUEST, claudeDir, commands, exec, run } from './platform'
 import { type CompressArgs, type CompressConfig, type Plan, PlanError, type Queued, UNKNOWN_ID, itemBody, keptOf, keptUserCount, mergeQueue, planCompression } from './compress'
 import { messageRef, tagLine, trailingRef } from './ids'
 import { COMPRESS_TOOL, COMPRESSED_BLOCK_HEADER, DuplicateIdError, type Index, indexRows, tagOf } from './model'
-import { continuePrompt, iterationNudge, limitNudge, MERGE_HINT, prunePrompt, queuedResult, systemPrompt, toolDescription } from './prompts'
+import { continuePrompt, iterationNudge, limitNudge, prunePrompt, queuedResult, systemPrompt, toolDescription } from './prompts'
 import { answeredRequests, approxTokens, blockReport, formatTokens, historyReport, resolveLimit, rowChars, tokensOf, tokensPerChar, userReport } from './nudges'
 import { isProtected } from './protected'
-import { foldCompressInput, STUB_LIMIT_CHARS, STUB_MAX_CHARS, stopPrompt, stopTier } from './stop'
+import { stopPrompt, stopTier } from './stop'
 import { applyPrunes, callSignature, markPruned, staleReminders, type StrategyConfig } from './strategies'
 import { emptyStats, hashSignature, isAwaitingFirst, recordCall, recordCompaction, recordFirstRequest, recordTurn, renderStats, savedTokens, type Stats, type TurnUsage } from './stats'
 import { assertAnswered, assertCurrent, isBoundary, parseTranscript, sinceBoundary, utf8Length } from './transcript'
@@ -20,7 +20,6 @@ type Config = CompressConfig &
     maxContextLimit: string
     minContextLimit: string
     nudgeFrequency: number
-    summaryBuffer: boolean
     minRemovedShare: number
     outputDays: number
   }
@@ -41,16 +40,14 @@ const ITERATION_NUDGE_AFTER = 15
 const INPUT_SCHEMA = {
   type: 'object',
   properties: {
-    topic: { type: 'string', description: 'Three to five word label for the compression' },
     content: {
       type: 'array',
-      description: 'Ranges to replace, each with its two boundary IDs and, unless dropped, a summary',
+      description: 'Ranges to drop, each by its two boundary IDs',
       items: {
         type: 'object',
         properties: {
           startId: { type: 'string', description: 'First ID of the range: mNNNN or bN' },
           endId: { type: 'string', description: 'Last ID of the range: mNNNN or bN' },
-          summary: { type: 'string', description: 'Text that stands in for everything in the range; leave it out to drop a dead range' },
           save: { type: 'array', items: { type: 'string' }, description: 'IDs of tool outputs in the range to keep in files instead of dropping' },
           drop: { type: 'array', items: { type: 'string' }, description: 'IDs of user messages in the range to drop; allowed only past the kept-user-message limit' },
         },
@@ -58,7 +55,7 @@ const INPUT_SCHEMA = {
       },
     },
   },
-  required: ['topic', 'content'],
+  required: ['content'],
 }
 
 async function log($: Dollar, line: string) {
@@ -255,11 +252,7 @@ function guidance(idx: Index, rows: readonly Row[], scale: number) {
   return [blockReport(idx.blocks, scale), historyReport(rows, idx, scale), userReport(keptUserCount(rows, idx))].filter(s => s.length > 0).join('\n\n')
 }
 
-/** The max limit, raised by the tokens the active summaries hold. */
-function maxLimit(config: Config, window: number, idx: Index, scale: number): number {
-  const buffer = config.summaryBuffer ? [...idx.blocks.values()].reduce((total, b) => total + tokensOf(b.summary.length, scale), 0) : 0
-  return resolveLimit(config.maxContextLimit, window) + buffer
-}
+const maxLimit = (config: Config, window: number) => resolveLimit(config.maxContextLimit, window)
 
 /** The engine's context figure is the old session's until the first request after a compaction; nothing is decided on it then. */
 async function figuresStale($: Dollar): Promise<boolean> {
@@ -278,7 +271,7 @@ async function computeNudges($: Dollar, config: Config, state: State): Promise<s
   const idx = indexRows(rows)
   const scale = tokensPerChar(rows)
   if (scale === undefined) return []
-  const over = context.tokens > maxLimit(config, context.window, idx, scale)
+  const over = context.tokens > maxLimit(config, context.window)
   if (!over && !iterating) return []
   state.sinceNudge = 0
 
@@ -306,7 +299,7 @@ async function stopReason($: Dollar, config: Config, state: State): Promise<stri
   const idx = indexRows(rows)
   const scale = tokensPerChar(rows)
   if (scale === undefined) return undefined
-  const tier = stopTier(context.tokens, min, maxLimit(config, context.window, idx, scale))
+  const tier = stopTier(context.tokens, min, maxLimit(config, context.window))
   const advice = tier === 'drop' ? historyReport(rows, idx, scale) : guidance(idx, rows, scale)
 
   return [stopPrompt(tier, COMPRESS_TOOL), advice].filter(part => part.length > 0).join('\n\n')
@@ -321,24 +314,11 @@ async function queueCompress($: Dollar, config: Config, state: State, args: Comp
       throw err instanceof PlanError && err.message.includes(UNKNOWN_ID) ? new LagError(err.message) : err
     }
   })
-  if (!state.pruning) await assertStubsUnderMin($, config, args, plans)
   const id = await $.session.id()
   const { queue, notes } = mergeQueue(await readQueue($, id), plans)
   await writeQueue($, id, queue)
   Object.assign(state, { sinceNudge: Infinity, queuedThisTurn: true, applyPending: true })
   return queuedResult(plans.filter(p => queue.some(q => q.entry === p.entry)).reduce((n, p) => n + p.messageCount, 0), notes)
-}
-
-/** Under the min limit nothing is paraphrased: a range may only be dropped, with a stub for a summary, and may not cover a block,
-    whose summary the stub would replace. */
-async function assertStubsUnderMin($: Dollar, config: Config, args: CompressArgs, plans: readonly Plan[]) {
-  const { context } = await $.session.usage()
-  if (context.tokens === undefined || context.tokens >= resolveLimit(config.minContextLimit, context.window)) return
-  const merging = plans.filter(p => p.consumedBlockIds.length > 0).map(p => `${p.entry.startId}..${p.entry.endId} covers ${p.consumedBlockIds.map(n => `b${n}`).join(', ')}`)
-  if (merging.length > 0) throw new PlanError(`Context is ${formatTokens(context.tokens)}, under the ${config.minContextLimit} limit: blocks can be merged only above it, so ranges must not cover them. ${merging.join(', ')}.`)
-  const long = args.content.filter(c => (c.summary?.length ?? 0) > STUB_LIMIT_CHARS).map(c => `${c.startId}..${c.endId} has ${c.summary!.length}`)
-  if (long.length > 0)
-    throw new PlanError(`Context is ${formatTokens(context.tokens)}, under the ${config.minContextLimit} limit: summaries must be stubs of about ${STUB_MAX_CHARS} characters, ${STUB_LIMIT_CHARS} at most (what was dropped and why). ${long.join(', ')}.`)
 }
 
 /** The id of Claude Code's auto-memory section in the system prompt (verified on 2.1.316); absent when auto memory is off. */
@@ -356,7 +336,7 @@ type Draft = { idx: Index; plans: Plan[]; pruned: Set<string>; compaction: Compa
 /** The compaction of the queue and the strategies, with what it removes and what it makes the cache rewrite: everything from its first change on. */
 function draftCompaction(rows: readonly Row[], path: string, queued: readonly Queued[], config: Config): Draft {
   const idx = indexRows(rows)
-  const plans = planCompression(rows, idx, { topic: 'queued', content: queued.map(q => q.entry) }, config, outputsDir(path))
+  const plans = planCompression(rows, idx, { content: queued.map(q => q.entry) }, config, outputsDir(path))
   const pruned = markPruned(idx, config)
   const compaction = planCompaction(rows, applyPrunes(rows, idx, pruned), plans, idx.maxBlockId + 1)
   const out = compaction.rows
@@ -364,11 +344,11 @@ function draftCompaction(rows: readonly Row[], path: string, queued: readonly Qu
 }
 
 /** Whether a compaction is worth making now: it removes enough for its cache rewrite, or the context is over the max, which needs the
-    rate the summaries are sized by. Logs why it waits otherwise. */
+    rate the sizes are measured by. Logs why it waits otherwise. */
 async function compactionPays($: Dollar, config: Config, draft: Draft): Promise<boolean> {
   const { context } = await $.session.usage()
   if (context.tokens === undefined) throw new Error('no request has been answered yet, so the size of the context is unknown')
-  if (paysForRewrite(config, draft.removed, draft.rewritten) || (draft.scale !== undefined && context.tokens > maxLimit(config, context.window, draft.idx, draft.scale))) return true
+  if (paysForRewrite(config, draft.removed, draft.rewritten) || (draft.scale !== undefined && context.tokens > maxLimit(config, context.window))) return true
   await log($, `compaction waits: it would remove ${sized(draft.removed, draft.scale)} and make the cache rewrite ${sized(draft.rewritten, draft.scale)} (minRemovedShare ${config.minRemovedShare})`)
 
   return false
@@ -672,9 +652,7 @@ export const register: Register = (on, options) => {
   on('command.run', { command: 'dcp-prune' }, async ($, e) =>
     answer($, async () => {
       state.pruning = true
-      const { context } = await $.session.usage()
-      const overMax = context.tokens !== undefined && context.tokens > resolveLimit(config.maxContextLimit, context.window)
-      const hint = e.args.trim() || (overMax ? MERGE_HINT : '')
+      const hint = e.args.trim()
       $.clock.after(SUBMIT_DELAY_MS, async () => {
         try {
           await submitOwn($, state, prunePrompt(COMPRESS_TOOL, hint))
@@ -692,13 +670,7 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'PromptHint' }, async ($, e, next) => (state.status === undefined ? next(e) : next({ ...e, props: { ...e.props, tail: `dcp: ${state.status}` } })))
 
-  on('ui.render', { component: 'ToolUse' }, async ($, e, next) => {
-    if (e.props.tool !== COMPRESS_TOOL) return next(e)
-
-    return next({ ...e, props: { ...e.props, input: foldCompressInput(e.props.input) } })
-  })
-
-  // A block is stored as a user row, so the terminal would draw its whole summary as a message: fold it to one line, all of it on ctrl+o.
+  // A block is stored as a user row, so the terminal would draw all it keeps as one message: fold it to one line, all of it on ctrl+o.
   // The messages it keeps stay drawn under that line, user messages dim as typed input and the agent's as markdown, so the conversation reads on across the fold.
   on('ui.render', { component: 'UserMessage' }, async ($, e, next) => {
     const ref = e.props.text.startsWith(COMPRESSED_BLOCK_HEADER) ? trailingRef(e.props.text) : null

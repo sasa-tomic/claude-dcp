@@ -258,7 +258,7 @@ export const complete = ($: any, answer = 'all done', usage?: unknown) => $.turn
 export const start = ($: any, isInteractive = true) => $.session.start({ cwd: CWD, surface: isInteractive ? 'terminal' : null, isInteractive })
 export const submit = ($: any, text = 'hi', extra = {}) => $.prompt.submit({ text, ...extra })
 export const COMPRESS_CALL = 'toolu_compress'
-export const compress = ($: any, content: unknown[]) => $.tool.call({ tool: TOOL, topic: 'T', content, tool_use_id: COMPRESS_CALL })
+export const compress = ($: any, content: unknown[]) => $.tool.call({ tool: TOOL, content, tool_use_id: COMPRESS_CALL })
 /** One model request, read to its end; the kit's stream returns the result when done (its `result` is unset). */
 export async function step($: any, index = 1, agentId?: string) {
   const stream = $.turn.step({ turnId: 'turn-1', index, model: 'm', messageCount: 1, agentId })

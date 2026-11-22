@@ -4,7 +4,8 @@ import type { On } from 'claude-code'
 import { test, COMPRESS_CALL, CWD, HOME, ID, LOG, OLD, PROJECTS, SRC, STATUS, TOOL, complete, compress, hintTail, conversation, sessionFile, start, step, submit, world } from './world.fixture'
 import type { World } from './world.fixture'
 import { indexRows } from './model'
-import { AFTER_CALL, MERGE_HINT } from './prompts'
+import { tagLine } from './ids'
+import { AFTER_CALL } from './prompts'
 import { emptyStats, recordFirstRequest, recordCompaction, type TurnUsage } from './stats'
 import { Transcript } from './rows.fixture'
 import { isBoundary, parseTranscript, serializeTranscript, sinceBoundary } from './transcript'
@@ -16,8 +17,9 @@ describe('session.start', () => {
     const [spec] = seen.tools
     expect(spec.name).toBe('compress')
     expect(spec.isDeferred).toBe(false)
-    expect(spec.description.startsWith('Replace spans of the conversation with summaries.')).toBe(true)
-    expect(spec.inputSchema.required).toEqual(['topic', 'content'])
+    expect(spec.description.startsWith('Drop ranges of the conversation by their IDs.')).toBe(true)
+    expect(spec.inputSchema.required).toEqual(['content'])
+    expect(Object.keys(spec.inputSchema.properties.content.items.properties)).toEqual(['startId', 'endId', 'save', 'drop'])
     expect(spec.inputSchema.properties.content.items.required).toEqual(['startId', 'endId'])
   })
 
@@ -238,7 +240,7 @@ describe('tool.call tagging and nudges', () => {
   test('denies the compress tool to a subagent with the reason, instead of the engine\'s missing-hook error', async ($, on) => {
     world(on, { tokens: 100, rows: () => conversation().rows })
     await start($)
-    const r = await $.tool.call({ tool: TOOL, topic: 'T', content: [], agentId: 'sub' } as any)
+    const r = await $.tool.call({ tool: TOOL, content: [], agentId: 'sub' } as any)
     expect(r.deny).toBe("mcp__dcp__compress is for the main conversation only; a subagent's messages carry no ids.")
   })
 
@@ -312,48 +314,20 @@ describe('tool.call tagging and nudges', () => {
   test('sends no nudge while a queued compression waits for the next request, which applies it', async ($, on) => {
     world(on, { tokens: 110000, rows: () => conversation().rows })
     await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0001', summary: 'S' }])
+    await compress($, [{ startId: 'm0001', endId: 'm0001' }])
     expect((await $.tool.call({ tool: 'Read', file_path: '/x' })).context).toHaveLength(1)
   })
 })
 
 describe('compress tool', () => {
-  const summary = (startId: string, endId: string) => [{ startId, endId, summary: 'did the thing' }]
+  const range = (startId: string, endId: string) => [{ startId, endId }]
 
   test('queues a valid range and answers like DCP', async ($, on) => {
     world(on, { tokens: 100, rows: () => conversation().rows })
     await start($)
-    const r = await compress($, summary('m0001', 'm0003'))
+    const r = await compress($, range('m0001', 'm0003'))
     expect(r.result).toMatch(/^Queued 3 messages for compression\./)
     expect(r.context).toEqual(['<dcp-message-id>m0004</dcp-message-id>'])
-  })
-
-  test('under the min limit, denies a summary longer than a stub so nothing is paraphrased', async ($, on) => {
-    world(on, { tokens: 49000, rows: () => conversation().rows })
-    await start($)
-    const r = await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'x'.repeat(301) }])
-    expect(r.deny).toBe('Context is 49.0k, under the 50000 limit: summaries must be stubs of about 200 characters, 300 at most (what was dropped and why). m0001..m0003 has 301.')
-    expect((await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'x'.repeat(300) }])).result).toContain('Queued')
-    expect((await compress($, [{ startId: 'm0001', endId: 'm0003' }])).result).toContain('Queued')
-  })
-
-  test('under the min limit, denies a range over a block, whose summary its stub would replace', async ($, on) => {
-    const t = new Transcript()
-    t.block(1, 'earlier work')
-    t.prompt('goal', 'm0001')
-    t.call('Bash', { command: 'ls' }, { ref: 'm0002' })
-    world(on, { tokens: 49000, rows: () => t.rows })
-    await start($)
-    expect((await compress($, [{ startId: 'b1', endId: 'm0002', summary: 'stub' }])).deny).toBe(
-      'Context is 49.0k, under the 50000 limit: blocks can be merged only above it, so ranges must not cover them. b1..m0002 covers b1.',
-    )
-    expect((await compress($, [{ startId: 'm0001', endId: 'm0002', summary: 'stub' }])).result).toContain('Queued')
-  })
-
-  test('from the min limit up, accepts a full summary', async ($, on) => {
-    world(on, { tokens: 50000, rows: () => conversation().rows })
-    await start($)
-    expect((await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'x'.repeat(5000) }])).result).toContain('Queued')
   })
 
   test('denies a compress in a transcript where one id tags two messages, with the cause, instead of failing the hook', async ($, on) => {
@@ -361,32 +335,32 @@ describe('compress tool', () => {
     t.prompt('again', 'm0003')
     world(on, { tokens: 100, rows: () => t.rows })
     await start($)
-    expect((await compress($, summary('m0001', 'm0002'))).deny).toMatch(/^message id m0003 appears at rows \d+ and \d+: two Claude Code processes/)
+    expect((await compress($, range('m0001', 'm0002'))).deny).toMatch(/^message id m0003 appears at rows \d+ and \d+: two Claude Code processes/)
   })
 
   test('denies an invalid range with the DCP error so the model can retry', async ($, on) => {
     world(on, { tokens: 100, rows: () => conversation().rows })
     await start($)
-    const r = await compress($, summary('m0003', 'm0002'))
+    const r = await compress($, range('m0003', 'm0002'))
     expect(r.deny).toBe('startId m0003 comes after endId m0002')
   })
 
   test('folds a later call into the queue: denies a partial overlap, skips a range already covered, replaces covered ranges', async ($, on) => {
     world(on, { tokens: 100, rows: () => conversation().rows })
     await start($)
-    await compress($, summary('m0001', 'm0002'))
-    expect((await compress($, summary('m0002', 'm0003'))).deny).toBe(
+    await compress($, range('m0001', 'm0002'))
+    expect((await compress($, range('m0002', 'm0003'))).deny).toBe(
       'content[0] (m0002..m0003) partly overlaps m0001..m0002, queued by an earlier call and not applied yet. Cover all of m0001..m0002 to replace it, or none of it.',
     )
-    expect((await compress($, summary('m0002', 'm0002'))).result).toContain('m0002..m0002 skipped: it lies inside m0001..m0002, already queued')
-    expect((await compress($, summary('m0001', 'm0003'))).result).toContain('m0001..m0003 replaces m0001..m0002, queued earlier')
+    expect((await compress($, range('m0002', 'm0002'))).result).toContain('m0002..m0002 skipped: it lies inside m0001..m0002, already queued')
+    expect((await compress($, range('m0001', 'm0003'))).result).toContain('m0001..m0003 replaces m0001..m0002, queued earlier')
   })
 
   test('waits for the transcript to catch up before declaring an id unavailable', async ($, on) => {
     const t = conversation()
     const { clock } = world(on, { tokens: 100, rows: () => t.rows })
     await start($)
-    const call = compress($, summary('m0001', 'm0004'))
+    const call = compress($, range('m0001', 'm0004'))
     await clock.advance(1000)
     t.call('Read', {}, { ref: 'm0004' })
     await clock.advance(1000)
@@ -396,7 +370,7 @@ describe('compress tool', () => {
   test('denies an id that never appears after the attempts', async ($, on) => {
     const { clock } = world(on, { tokens: 100, rows: () => conversation().rows })
     await start($)
-    const call = compress($, summary('m0001', 'm0099'))
+    const call = compress($, range('m0001', 'm0099'))
     await clock.advance(10_000)
     expect((await call).deny).toContain('endId m0099 is not in the current context')
   })
@@ -416,7 +390,7 @@ describe('mid-turn apply', () => {
   }
   const withCall = () => {
     const t = before()
-    t.call(TOOL, { topic: 'T', content: [] }, { id: COMPRESS_CALL, output: 'Queued' })
+    t.call(TOOL, { content: [] }, { id: COMPRESS_CALL, output: 'Queued' })
     return t
   }
   const aborted = ($: any) => $.turn.complete({ answer: '', durationMs: 1, isAborted: true, turnId: 'turn-1', reason: 'aborted' })
@@ -424,7 +398,7 @@ describe('mid-turn apply', () => {
   test('the request after a compress call stops the turn; its end compacts and continues the work with a prompt', async ($, on) => {
     const { seen } = world(on, { tokens: 100, rows: () => withCall().rows })
     await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'GOAL: did the thing' }])
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
     expect(await step($)).toMatchObject({ answer: '', toolUses: [], stopReason: null })
     expect(seen.steps).toEqual([]) // no request was sent
     expect(seen.aborts).toEqual(['turn-1'])
@@ -440,7 +414,7 @@ describe('mid-turn apply', () => {
     let rows = before().rows // the compress call and its result are not written yet
     const { clock, seen } = world(on, { tokens: 100, rows: () => rows })
     await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'S' }])
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
     await step($)
     const ending = aborted($)
     await clock.advance(500)
@@ -456,7 +430,7 @@ describe('mid-turn apply', () => {
     const w: World = { tokens: 100, rows: () => t.rows, skipCompaction: 'another plugin vetoed it' }
     const { seen } = world(on, w)
     await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'S' }])
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
     await step($)
     await aborted($)
     expect(seen.toasts).toEqual(['dcp: the compaction was refused, so the queued compressions wait for the next turn end: another plugin vetoed it'])
@@ -472,7 +446,7 @@ describe('mid-turn apply', () => {
     t.text('x'.repeat(20000))
     const { seen } = world(on, { tokens: 100, rows: () => t.rows })
     await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0001', summary: 'S' }])
+    await compress($, [{ startId: 'm0001', endId: 'm0001' }])
     expect(await step($)).toMatchObject({ answer: 'model answer' })
     expect(seen.aborts).toEqual([])
     expect(seen.writes[LOG]).toContain('compaction waits')
@@ -484,7 +458,7 @@ describe('mid-turn apply', () => {
     t.call('Read', { file_path: '/a' }, { ref: 'm0002', output: 'A'.repeat(4000) })
     const { seen } = world(on, { tokens: 100, rows: () => t.rows })
     await start($)
-    await compress($, [{ startId: 'm0002', endId: 'm0002', summary: 'S' }])
+    await compress($, [{ startId: 'm0002', endId: 'm0002' }])
     await step($)
     expect(seen.aborts).toHaveLength(1)
   })
@@ -493,7 +467,7 @@ describe('mid-turn apply', () => {
     const { seen } = world(on, { tokens: 100, rows: () => withCall().rows })
     await start($)
     expect(await step($)).toMatchObject({ answer: 'model answer' })
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'S' }])
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
     expect(await step($, 1, 'sub')).toMatchObject({ answer: 'model answer' })
     expect(seen.aborts).toEqual([])
   })
@@ -503,7 +477,7 @@ describe('turn.complete', () => {
   async function queued($: any, on: On, rowsOf = () => conversation().rows, extra: Partial<World> = {}) {
     const w = world(on, { tokens: 100, rows: rowsOf, ...extra })
     await start($)
-    await compress($, [{ startId: 'm0002', endId: 'm0003', summary: 'GOAL: did the thing' }])
+    await compress($, [{ startId: 'm0002', endId: 'm0003' }])
     return w
   }
 
@@ -515,7 +489,7 @@ describe('turn.complete', () => {
     expect(seen.compactions).toEqual([])
   })
 
-  test('hands the compaction the range as its summary, the strategies applied, and every other message with its handle', async ($, on) => {
+  test('hands the compaction the range as an empty block, the strategies applied, and every other message with its handle', async ($, on) => {
     const t = conversation()
     t.call('Read', { file_path: '/a' }, { ref: 'm0004', output: 'AAA again' }) // duplicate of m0002's call, outside the range
     const { seen } = await queued($, on, () => t.rows, {})
@@ -523,7 +497,7 @@ describe('turn.complete', () => {
     const [out] = seen.compactions
     const uuids = t.rows.map(r => r.uuid)
     expect(out.map((m: any) => m.handle ?? m.text.split('\n')[0])).toEqual([uuids[0], '[Compressed conversation section]', uuids[8], uuids[9], uuids[10]])
-    expect(out[1].text).toContain('GOAL: did the thing')
+    expect(out[1].text).toBe(`[Compressed conversation section]\n${tagLine('b1')}`)
     expect(seen.writes[LOG]).toContain('1 ranges compressed, 1 tool calls pruned') // the repeated Read
     expect(seen.writes[sessionFile(ID, 'queue')]).toBe('[]')
   })
@@ -599,11 +573,11 @@ describe('turn.complete', () => {
     return t
   }
 
-  test('writes the outputs a range saves into dcp-outputs, named in its summary', async ($, on) => {
+  test('writes the outputs a range saves into dcp-outputs, named in its block', async ($, on) => {
     const t = bigConversation()
     const { seen } = world(on, { tokens: 100, rows: () => t.rows })
     await start($)
-    await compress($, [{ startId: 'm0002', endId: 'm0003', summary: 'GOAL', save: ['m0003'] }])
+    await compress($, [{ startId: 'm0002', endId: 'm0003', save: ['m0003'] }])
     await complete($)
     const saved = `${PROJECTS}/-work-proj/dcp-outputs/${indexRows(t.rows).units.get('m0003')!.call!.id}.txt`
     expect(seen.shell[0]).toEqual(['mkdir', '-p', `${PROJECTS}/-work-proj/dcp-outputs`])
@@ -625,12 +599,12 @@ describe('turn.complete', () => {
     const t = tailHeavy()
     const { seen } = world(on, { tokens: 100, rows: () => t.rows })
     await start($)
-    await compress($, [{ startId: 'm0002', endId: 'm0002', summary: 'read' }])
+    await compress($, [{ startId: 'm0002', endId: 'm0002' }])
     await complete($)
     expect(seen.compactions).toEqual([])
     expect(seen.writes[LOG]).toMatch(/compaction waits: it would remove ~\d+ and make the cache rewrite ~2\.\dk \(minRemovedShare 0\.5\)/)
     expect(seen.writes[LOG]).toContain('compaction skipped: dcp: the queued compression does not pay for its cache rewrite yet')
-    await compress($, [{ startId: 'm0003', endId: 'm0003', summary: 'listing' }])
+    await compress($, [{ startId: 'm0003', endId: 'm0003' }])
     await complete($)
     expect(seen.compactions).toHaveLength(1)
   })
@@ -641,7 +615,7 @@ describe('turn.complete', () => {
     t.text('all done')
     const { seen } = world(on, { tokens: 100, rows: () => t.rows })
     await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0001', summary: 'goal' }])
+    await compress($, [{ startId: 'm0001', endId: 'm0001' }])
     await complete($)
     expect(seen.toasts[0]).toMatch(/: \d+ characters removed \(estimated\)$/)
     expect(await hintTail($, seen)).toMatch(/^dcp: compressed \d+ characters \(estimate\)$/)
@@ -652,17 +626,9 @@ describe('turn.complete', () => {
     const t = tailHeavy()
     const { seen } = world(on, { tokens: 110000, rows: () => t.rows })
     await start($)
-    await compress($, [{ startId: 'm0002', endId: 'm0002', summary: 'read' }])
+    await compress($, [{ startId: 'm0002', endId: 'm0002' }])
     await complete($)
     expect(seen.compactions).toHaveLength(1)
-  })
-
-  test('reports growth when the summary is larger than what it replaces', async ($, on) => {
-    const { seen } = world(on, { tokens: 110000, rows: () => conversation().rows })
-    await start($)
-    await compress($, [{ startId: 'm0002', endId: 'm0002', summary: 'verbose '.repeat(500) }])
-    await complete($)
-    expect(seen.toasts[0]).toMatch(/: ~\d+ added \(estimated\)/)
   })
 
   const answered = (usage: Partial<TurnUsage>) => ({ type: 'assistant', uuid: 'new1', parentUuid: null, sessionId: 's', message: { id: 'new', role: 'assistant', content: [{ type: 'text', text: 'hi' }], usage } })
@@ -674,7 +640,7 @@ describe('turn.complete', () => {
     const placeholder = { ...answered(zero), message: { id: 'synthetic', model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text: 'No response requested.' }], usage: zero } }
     const { seen } = world(on, { tokens: 100, rows: () => t.rows, appended: [placeholder, answered(turnUsage())] })
     await start($)
-    await compress($, [{ startId: 'm0002', endId: 'm0003', summary: 'GOAL: did the thing' }])
+    await compress($, [{ startId: 'm0002', endId: 'm0003' }])
     await complete($)
     await complete($, 'anything', turnUsage())
     expect(await hintTail($, seen)).toBe('dcp: context 100 / 200.0k (0%) · saved 45 so far')
@@ -755,7 +721,7 @@ describe('session.compact', () => {
   test('a compaction dcp did not start (/compact, the engine\'s threshold) drops the queue, whose ranges it no longer matches', async ($, on) => {
     const { seen } = world(on, { tokens: 100, rows: () => conversation().rows })
     await start($)
-    await compress($, [{ startId: 'm0002', endId: 'm0003', summary: 'S' }])
+    await compress($, [{ startId: 'm0002', endId: 'm0003' }])
     await $.session.compact({ trigger: 'manual' } as any)
     expect(seen.writes[sessionFile(ID, 'queue')]).toBe('[]')
   })
@@ -763,7 +729,7 @@ describe('session.compact', () => {
   test("a subagent's compaction leaves the queue alone", async ($, on) => {
     const { seen } = world(on, { tokens: 100, rows: () => conversation().rows })
     await start($)
-    await compress($, [{ startId: 'm0002', endId: 'm0003', summary: 'S' }])
+    await compress($, [{ startId: 'm0002', endId: 'm0003' }])
     await $.session.compact({ trigger: 'manual', agentId: 'sub' } as any)
     expect(JSON.parse(seen.writes[sessionFile(ID, 'queue')]!)).toHaveLength(1)
   })
@@ -797,19 +763,6 @@ describe('/dcp-prune', () => {
     expect(seen.origins).toEqual([expect.objectContaining({ asUser: true })]) // read bare, without the engine's plugin frame
   })
 
-  test('over the max limit without a hint, asks to merge all older blocks; a given hint or a context under the max keeps its own focus', async ($, on) => {
-    const { clock, seen } = world(on, { tokens: 100001, rows: () => conversation().rows })
-    await start($)
-    await prune($)
-    await clock.advance(1000)
-    expect(seen.prompts[0]).toContain(`Focus: ${MERGE_HINT}`)
-    await complete($)
-    await prune($, 'the audit work')
-    await clock.advance(1000)
-    expect(seen.prompts[1]).toContain('Focus: the audit work')
-    expect(seen.prompts[1]).not.toContain(MERGE_HINT)
-  })
-
   test('under the max limit without a hint, asks for no focus', async ($, on) => {
     const { clock, seen } = world(on, { tokens: 100000, rows: () => conversation().rows })
     await start($)
@@ -824,24 +777,13 @@ describe('/dcp-prune', () => {
     await prune($)
     await clock.advance(1000)
     expect(seen.toasts.at(-1)).toContain('prompt.submit')
-    expect((await compress($, [{ startId: 'm0001', endId: 'm0001', summary: 'x'.repeat(500) }])).deny).toContain('summaries must be stubs')
-  })
-
-  test('lets a full summary through under the min limit, which the stub rule would deny, and only until its turn ends', async ($, on) => {
-    const { clock } = world(on, { tokens: 49000, rows: () => conversation().rows })
-    await start($)
-    await prune($)
-    expect((await compress($, [{ startId: 'm0001', endId: 'm0001', summary: 'x'.repeat(500) }])).result).toContain('Queued')
-    await complete($)
-    await clock.advance(1000)
-    expect((await compress($, [{ startId: 'm0003', endId: 'm0003', summary: 'x'.repeat(500) }])).deny).toContain('summaries must be stubs')
   })
 
   test('its compression waits for the turn end instead of stopping the turn mid-way', async ($, on) => {
     const { seen } = world(on, { tokens: 100, rows: () => conversation().rows })
     await start($)
     await prune($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'S' }])
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
     expect(await step($)).toMatchObject({ answer: 'model answer' })
     expect(seen.aborts).toEqual([])
   })
@@ -851,12 +793,12 @@ describe('/dcp-prune', () => {
     const { clock, seen } = world(on, { tokens: 100, rows: () => t.rows })
     await start($)
     await prune($)
-    await compress($, [{ startId: 'm0002', endId: 'm0002', summary: 'read' }])
+    await compress($, [{ startId: 'm0002', endId: 'm0002' }])
     await complete($)
     await clock.advance(1000)
     expect(seen.compactions).toHaveLength(1)
     expect(seen.writes[LOG]).not.toContain('compaction waits')
-    await compress($, [{ startId: 'm0001', endId: 'm0001', summary: 'goal' }])
+    await compress($, [{ startId: 'm0001', endId: 'm0001' }])
     await complete($)
     await clock.advance(1000)
     expect(seen.compactions).toHaveLength(1)
@@ -869,7 +811,7 @@ describe('/dcp-prune', () => {
     await start($)
     await prune($)
     await complete($)
-    await compress($, [{ startId: 'm0002', endId: 'm0002', summary: 'read' }])
+    await compress($, [{ startId: 'm0002', endId: 'm0002' }])
     await complete($)
     await clock.advance(1000)
     expect(seen.compactions).toEqual([])
@@ -885,11 +827,10 @@ describe('classic.Stop', () => {
     return w
   }
 
-  test('under the min limit, holds the stop back once with the drop prompt: ranges without summaries, no paraphrase', async ($, on) => {
+  test('under the min limit, holds the stop back once with the drop prompt: dead stretches only', async ($, on) => {
     await toolTurn($, on, 30000)
     const { block } = await stop($)
     expect(block).toContain('DROP')
-    expect(block).toContain('no summary')
     expect(block).toContain('mcp__dcp__compress')
     expect(block).toContain('- m0001..m0003 ')
     expect(block).toContain(AFTER_CALL)
@@ -900,7 +841,7 @@ describe('classic.Stop', () => {
   test('a compress made after the hold-back compacts at the turn end: the turn is not stopped, nothing is asked to continue', async ($, on) => {
     const { clock, seen } = await toolTurn($, on, 30000)
     await stop($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'S' }])
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
     expect(await step($)).toMatchObject({ answer: 'model answer' })
     expect(seen.aborts).toEqual([])
     await complete($)
@@ -909,11 +850,11 @@ describe('classic.Stop', () => {
     expect(seen.prompts).toEqual([])
   })
 
-  test('from the min limit up, asks to compress and merge the largest chunks', async ($, on) => {
+  test('from the min limit up, asks to drop the largest closed chunks too', async ($, on) => {
     await toolTurn($, on, 50000)
     const { block } = await stop($)
     expect(block).toContain('context over min')
-    expect(block).toContain('dead stretches without a summary')
+    expect(block).toContain('the largest closed chunks')
     expect(block).not.toContain('DROP')
   })
 
@@ -921,18 +862,7 @@ describe('classic.Stop', () => {
     await toolTurn($, on, 150001)
     const { block } = await stop($)
     expect(block).toContain('context over max')
-    expect(block).toContain('especially from the 2-3 most recent turns')
-  })
-
-  test('the max limit is raised by the tokens the active summaries hold', async ($, on) => {
-    const t = conversation()
-    t.block(1, 'S'.repeat(4000))
-    world(on, { tokens: 101000, rows: () => t.rows })
-    await start($)
-    await $.tool.call({ tool: 'Read', file_path: '/x' })
-    const { block } = await stop($)
-    expect(block).toContain('context over min')
-    expect(block).not.toContain('context over max')
+    expect(block).toContain('keeping the messages they do')
   })
 
   test('lets the stop through while the conversation has no two answered requests to size its messages by', async ($, on) => {
@@ -953,7 +883,7 @@ describe('classic.Stop', () => {
 
   test('asks again on a later prompt although an earlier compression still waits in the queue', async ($, on) => {
     await toolTurn($, on, 110000)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'dropped' }])
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
     expect((await stop($)).block).toBeUndefined()
     await submit($)
     await $.tool.call({ tool: 'Read', file_path: '/x' })
@@ -981,7 +911,7 @@ describe('classic.Stop', () => {
 
   test('lets the stop through when the model has already queued a compression this turn', async ($, on) => {
     await toolTurn($, on, 110000)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'dropped' }])
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
     expect((await stop($)).block).toBeUndefined()
   })
 
@@ -1007,30 +937,6 @@ describe('classic.Stop', () => {
     w.readExit = 2
     expect((await stop($)).block).toBeUndefined()
     expect(seen.toasts.at(-1)).toContain('dcp: could not read the whole transcript')
-  })
-})
-
-describe('ui.render ToolUse', () => {
-  const render = ($: any, tool: string, input: unknown) =>
-    $.ui.render({ surface: 'terminal', component: 'ToolUse', requestId: 'u1', props: { tool_use_id: 'u1', tool, input, isRunning: false, isErrored: false, isInterrupted: false } })
-
-  test('folds each summary of a compress call to its head and size, keeping topic and ids', async ($, on) => {
-    const { seen } = world(on, { rows: () => [] })
-    await start($)
-    await render($, TOOL, { topic: 'T', content: [{ startId: 'm0001', endId: 'm0003', summary: 'x'.repeat(500) }, { startId: 'm0004', endId: 'm0005', summary: 'short' }, { startId: 'm0006', endId: 'm0007' }] })
-    expect(seen.rendered[0].input).toEqual({
-      topic: 'T',
-      content: [{ startId: 'm0001', endId: 'm0003', summary: `${'x'.repeat(80)}… (500 chars)` }, { startId: 'm0004', endId: 'm0005', summary: 'short' }, { startId: 'm0006', endId: 'm0007' }],
-    })
-  })
-
-  test('leaves other tools, and a compress call still streaming without summaries, as they are', async ($, on) => {
-    const { seen } = world(on, { rows: () => [] })
-    await start($)
-    await render($, 'Read', { content: [{ summary: 'y'.repeat(500) }] })
-    await render($, TOOL, { topic: 'T' })
-    expect(seen.rendered[0].input.content[0].summary).toHaveLength(500)
-    expect(seen.rendered[1].input).toEqual({ topic: 'T' })
   })
 })
 

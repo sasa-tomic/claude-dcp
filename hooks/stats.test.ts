@@ -76,7 +76,7 @@ describe('/dcp-stats', () => {
     const { clock } = world(on, { tokens: 100, rows: () => conversation().rows })
     await start($)
     await complete($, 'all done', usage())
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'GOAL: did the thing' }])
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
     await complete($)
     await clock.advance(1000)
     await $.tool.call({ tool: 'Read', file_path: '/a' })

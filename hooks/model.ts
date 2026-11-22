@@ -23,7 +23,7 @@ export type ToolCall = {
   isLaunch: boolean
   turn: number
 }
-export type Block = { row: number; summary: string }
+export type Block = { row: number; text: string }
 /** One id tags two messages: the transcript has two writers, so no range over its ids can be resolved. */
 export class DuplicateIdError extends Error {}
 export type Index = {
@@ -118,7 +118,7 @@ export function indexRows(rows: readonly Row[]): Index {
       const ref = trailingRef(text)
       if (ref?.startsWith('b') && text.startsWith(COMPRESSED_BLOCK_HEADER)) {
         claim(ref, { start: i, end: i })
-        blocks.set(Number(ref.slice(1)), { row: i, summary: text })
+        blocks.set(Number(ref.slice(1)), { row: i, text })
         return
       }
       open = i
@@ -149,7 +149,7 @@ export function indexRows(rows: readonly Row[]): Index {
   claimBuilt()
 
   // a user message a block keeps holds its id, so ids go on above it
-  const keptRefs = [...blocks.values()].flatMap(b => [...b.summary.matchAll(KEPT_USER_HEAD)].map(m => m[1]))
+  const keptRefs = [...blocks.values()].flatMap(b => [...b.text.matchAll(KEPT_USER_HEAD)].map(m => m[1]))
   const refNumbers = [...units.keys(), ...keptRefs].filter(r => r.startsWith('m')).map(r => Number(r.slice(1)))
   return {
     units,
