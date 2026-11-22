@@ -30,26 +30,22 @@ export async function run($: Dollar, child: Child) {
   if (exitCode !== 0) throw new Error(`${child.shown} failed: exit ${exitCode}, ${stderr}`)
 }
 
-const TITLE = '"aiTitle":"[^"]*"'
-const API_REQUEST = '{"type":"api-request'
+export const API_REQUEST = '{"type":"api-request'
 
 const unix = (...argv: string[]): Child => ({ argv, env: {}, shown: argv.join(' ') })
 
-/** Every outside command dcp runs. Exit codes follow grep's: 1 when `titles` finds none, 2 on any failure. */
+/** Every outside command dcp runs. */
 const UNIX = {
   mkdir: (dir: string) => unix('mkdir', '-p', dir),
-  /** Moves a file or folder into the folder `to`. */
-  move: (from: string, to: string) => unix('mv', from, `${to}/`),
   /** Deletes files and folders; a missing one is no error. */
   remove: (paths: string[]) => unix('rm', '-rf', '--', ...paths),
   /** Deletes the files under `dir` last written more than `minutes` ago. */
   removeOlder: (dir: string, minutes: number) => unix('find', dir, '-type', 'f', '-mmin', `+${minutes}`, '-delete'),
-  /** Prints every `"aiTitle":"..."` in `file`, one per line. */
-  titles: (file: string) => unix('grep', '-o', '-E', TITLE, file),
   /** Prints `file` without its per-request API log lines. */
   readTranscript: (file: string) => unix('grep', '-v', '-e', `^${API_REQUEST}`, file),
-  /** Writes standard input to `file`, byte for byte. */
-  writeTranscript: (file: string) => unix('dd', `of=${file}`, 'status=none'),
+  /** Writes standard input over `file` from byte `offset` on, in place: the bytes before and after it stay. GNU and uutils dd both
+      read `seek` in blocks of `bs`, so one block of `offset` bytes. */
+  patchTranscript: (file: string, offset: number) => unix('dd', `of=${file}`, `bs=${offset}`, 'seek=1', 'conv=notrunc', 'status=none'),
 }
 
 /** PowerShell's -EncodedCommand: the script as base64 of its UTF-16LE, so no quoting rule of the Windows command line touches it. */
@@ -69,16 +65,13 @@ const UTF8_OUT = `$w = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), $
 function windows(exe: string): typeof UNIX {
   return {
     mkdir: dir => ps(exe, 'mkdir', '[IO.Directory]::CreateDirectory($env:DCP_PATH) | Out-Null', { DCP_PATH: dir }),
-    move: (from, to) =>
-      ps(exe, 'move', '$d = [IO.Path]::Combine($env:DCP_TO, [IO.Path]::GetFileName($env:DCP_FROM)); if ([IO.Directory]::Exists($env:DCP_FROM)) { [IO.Directory]::Move($env:DCP_FROM, $d) } else { [IO.File]::Move($env:DCP_FROM, $d) }', { DCP_FROM: from, DCP_TO: to }),
     remove: paths => ps(exe, 'remove', 'foreach ($p in $env:DCP_PATHS -split [char]10) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force } }', { DCP_PATHS: paths.join('\n') }),
     removeOlder: (dir, minutes) =>
       ps(exe, 'removeOlder', '$cut = (Get-Date).AddMinutes(-[int]$env:DCP_MINUTES); Get-ChildItem -LiteralPath $env:DCP_PATH -File -Recurse -Force | Where-Object { $_.LastWriteTime -lt $cut } | Remove-Item -Force', { DCP_PATH: dir, DCP_MINUTES: String(minutes) }),
-    titles: file =>
-      ps(exe, 'titles', `${UTF8_OUT} $m = Select-String -LiteralPath $env:DCP_PATH -Pattern $env:DCP_PATTERN -CaseSensitive -AllMatches -Encoding UTF8; if (-not $m) { exit 1 }; foreach ($v in $m.Matches.Value) { $w.Write($v + [char]10) }; $w.Flush()`, { DCP_PATH: file, DCP_PATTERN: TITLE }),
     readTranscript: file =>
       ps(exe, 'readTranscript', `${UTF8_OUT} foreach ($l in [IO.File]::ReadLines($env:DCP_PATH)) { if (-not $l.StartsWith($env:DCP_SKIP, [StringComparison]::Ordinal)) { $w.Write($l + [char]10) } }; $w.Flush()`, { DCP_PATH: file, DCP_SKIP: API_REQUEST }),
-    writeTranscript: file => ps(exe, 'writeTranscript', '$f = [IO.File]::Create($env:DCP_PATH); [Console]::OpenStandardInput().CopyTo($f); $f.Close()', { DCP_PATH: file }),
+    patchTranscript: (file, offset) =>
+      ps(exe, 'patchTranscript', '$f = [IO.File]::Open($env:DCP_PATH, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite); $f.Seek([long]$env:DCP_OFFSET, [IO.SeekOrigin]::Begin) | Out-Null; [Console]::OpenStandardInput().CopyTo($f); $f.Close()', { DCP_PATH: file, DCP_OFFSET: String(offset) }),
   }
 }
 

@@ -50,10 +50,10 @@ describe('indexRows', () => {
 
   test('does not read tags quoted in the middle of text, in tool output or in assistant text', () => {
     const t = new Transcript()
-    t.prompt('ends with a tag\n<dcp-message-id>m0005</dcp-message-id>', undefined)
+    t.prompt('ends with a tag\n<dcp-message-id>m0005</dcp-message-id>', 'm0001')
     t.call('Read', {}, { output: 'x\n<dcp-message-id>m0006</dcp-message-id>' })
     t.text('I said\n<dcp-message-id>m0007</dcp-message-id>')
-    expect(indexRows(t.rows).units.size).toBe(0)
+    expect([...indexRows(t.rows).units.keys()]).toEqual(['m0001'])
   })
 
   test('finds the tag among several context entries of a tool result', () => {
@@ -95,6 +95,20 @@ describe('indexRows', () => {
     t.prompt('a', 'm0001')
     t.rows.push({ type: 'attachment', attachment: { type: 'hook_additional_context', content: ['<dcp-message-id>m0002</dcp-message-id>'], hookName: 'prompt.submit' } })
     expect(() => indexRows(t.rows)).toThrow('message id m0002 at row 2 has no prompt before it')
+  })
+
+  test('reads the id that ends the text of a message a compaction built anew, which has no tag row after it', () => {
+    const t = new Transcript()
+    t.prompt('go\n<dcp-message-id>m0001</dcp-message-id>') // 0
+    t.call('Read', {}, { id: 'c1' }) // 1 use, 2 result
+    t.rows[2].message.content.push({ type: 'text', text: '<dcp-message-id>m0002</dcp-message-id>' })
+    t.queued('also', 'human') // 3
+    t.rows.push({ ...t.rows[0], uuid: 'q', message: { role: 'user', content: 'also\n<dcp-message-id>m0003</dcp-message-id>' } }) // 4
+    const idx = indexRows(t.rows)
+    expect(idx.units.get('m0001')).toEqual({ start: 0, end: 0 })
+    expect(idx.units.get('m0002')).toMatchObject({ start: 1, end: 2, call: { id: 'c1' } })
+    expect(idx.units.get('m0003')).toEqual({ start: 4, end: 4 })
+    expect(idx.maxMessageRef).toBe(3)
   })
 
   test('fails loudly on a duplicated tag', () => {

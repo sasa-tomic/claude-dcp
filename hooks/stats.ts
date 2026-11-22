@@ -3,8 +3,8 @@ import { approxTokens, formatTokens, inputTokens } from './nudges'
 /** What the API reported for the requests of one turn, summed. */
 export type TurnUsage = { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number }
 
-/** The turns between two forks. `before` is the context of the last request before the fork, `first` that of the first request after it,
-    and `removed` their difference. Until that first request is seen (`copied` is set), the fork's own size is only `estimated`, if the conversation had a rate to estimate it by. */
+/** The turns between two compactions. `before` is the context of the last request before the compaction, `first` that of the first request after it,
+    and `removed` their difference. Until that first request is seen (`copied` is set), the compaction's own size is only `estimated`, if the conversation had a rate to estimate it by. */
 export type Segment = {
   removed: number
   before?: number
@@ -49,22 +49,22 @@ export function recordTurn(stats: Stats, context: number, usage: TurnUsage): Sta
   return { ...stats, segments: [...stats.segments.slice(0, -1), next] }
 }
 
-/** Opens the segment after a fork, remembering the calls whose output the fork compressed away. `copied` is the number of rows
-    of the forked transcript, so the first request after them is the fork's first. */
-export function recordFork(stats: Stats, fork: { before: number; estimated: number | undefined; copied: number; gone: readonly string[] }): Stats {
-  const opened = { ...segment(0, fork.before), estimated: fork.estimated, copied: fork.copied }
+/** Opens the segment after a compaction, remembering the calls whose output it compressed away. `copied` is the number of rows the
+    compaction wrote after its boundary, so the first request after them is the compaction's first. */
+export function recordCompaction(stats: Stats, compaction: { before: number; estimated: number | undefined; copied: number; gone: readonly string[] }): Stats {
+  const opened = { ...segment(0, compaction.before), estimated: compaction.estimated, copied: compaction.copied }
 
-  return { ...stats, segments: [...stats.segments, opened], gone: [...stats.gone, ...fork.gone].slice(-GONE_LIMIT) }
+  return { ...stats, segments: [...stats.segments, opened], gone: [...stats.gone, ...compaction.gone].slice(-GONE_LIMIT) }
 }
 
-/** Whether the last fork still waits for the first request after it, until when the engine's context figures are the old session's. */
+/** Whether the last compaction still waits for the first request after it, until when the engine's context figures are those from before it. */
 export const isAwaitingFirst = (stats: Stats) => stats.segments.at(-1)!.copied !== undefined
 
-/** Settles the fork the last segment opened: what the API counted for the first request after it. */
+/** Settles the compaction the last segment opened: what the API counted for the first request after it. */
 export function recordFirstRequest(stats: Stats, request: TurnUsage): Stats {
   const last = stats.segments.at(-1)!
   const { estimated: _estimated, copied: _copied, ...rest } = last
-  if (last.copied === undefined || last.before === undefined) throw new Error('no fork is waiting for its first request')
+  if (last.copied === undefined || last.before === undefined) throw new Error('no compaction is waiting for its first request')
   const first = inputTokens(request)
 
   return { ...stats, segments: [...stats.segments.slice(0, -1), { ...rest, first, removed: last.before - first, rewritten: request.cache_creation_input_tokens }] }
@@ -84,20 +84,20 @@ export function hashSignature(signature: string): string {
 const plural = (n: number, word: string) => `${n} ${word}${n === 1 ? '' : 's'}`
 
 export function renderStats(stats: Stats): string {
-  const forks = stats.segments.length - 1
+  const compactions = stats.segments.length - 1
   const turns = stats.segments.reduce((sum, s) => sum + s.turns, 0)
   const total = (field: 'uncached' | 'read' | 'written' | 'output') => stats.segments.reduce((sum, s) => sum + s[field], 0)
   const waiting = stats.segments.filter(s => s.copied !== undefined).length
   const lines = [
-    `${plural(forks, 'fork')} over ${plural(turns, 'turn')}; ${formatTokens(savedTokens(stats))} tokens removed (measured: the context before each fork minus the first request after it, which also holds your next prompt)${waiting > 0 ? `; ${waiting} not measured yet` : ''}.`,
+    `${plural(compactions, 'compaction')} over ${plural(turns, 'turn')}; ${formatTokens(savedTokens(stats))} tokens removed (measured: the context before each compaction minus the first request after it, which also holds your next prompt)${waiting > 0 ? `; ${waiting} not measured yet` : ''}.`,
     `${plural(stats.refetches, 'call')} repeated one compressed away (a proxy for lost information; a changed file counts too).`,
     '',
-    'Context per segment, first → last turn (peak), then what the fork that opened it did:',
+    'Context per segment, first → last turn (peak), then what the compaction that opened it did:',
     ...stats.segments.map((s, i) => {
       if (i === 0) return s.turns === 0 ? '1. no turn yet' : `1. ${plural(s.turns, 'turn')} · ${formatTokens(s.first)} → ${formatTokens(s.last)} (peak ${formatTokens(s.peak)})`
-      const fork = s.copied === undefined ? `fork removed ${formatTokens(s.removed)} of ${formatTokens(s.before!)}, its first request wrote ${formatTokens(s.rewritten)} to the cache` : `fork ${s.estimated === undefined ? 'not estimated' : `estimated at ${approxTokens(s.estimated)}`}, not measured until its first request`
+      const made = s.copied === undefined ? `compaction removed ${formatTokens(s.removed)} of ${formatTokens(s.before!)}, its first request wrote ${formatTokens(s.rewritten)} to the cache` : `compaction ${s.estimated === undefined ? 'not estimated' : `estimated at ${approxTokens(s.estimated)}`}, not measured until its first request`
 
-      return s.turns === 0 && s.copied !== undefined ? `${i + 1}. ${fork}` : `${i + 1}. ${plural(s.turns, 'turn')} · ${formatTokens(s.first)} → ${formatTokens(s.last)} (peak ${formatTokens(s.peak)}) · ${fork}`
+      return s.turns === 0 && s.copied !== undefined ? `${i + 1}. ${made}` : `${i + 1}. ${plural(s.turns, 'turn')} · ${formatTokens(s.first)} → ${formatTokens(s.last)} (peak ${formatTokens(s.peak)}) · ${made}`
     }),
     '',
     `Billed tokens: ${formatTokens(total('uncached'))} uncached · ${formatTokens(total('written'))} cache writes · ${formatTokens(total('read'))} cache reads · ${formatTokens(total('output'))} output.`,

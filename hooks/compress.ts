@@ -21,7 +21,7 @@ export type Plan = {
   finalSummary: string
   /** The blocks inside the range, whose summaries `finalSummary` replaces. */
   consumedBlockIds: number[]
-  /** Tool outputs the model chose to keep out of the context, written to `path` at the fork. */
+  /** Tool outputs the model chose to keep out of the context, written to `path` at the compaction. */
   saves: { path: string; text: string }[]
 }
 
@@ -159,7 +159,7 @@ export function assertDisjoint(spans: readonly Span[]): void {
   if (issues.length > 0) throw new PlanError(bullets(issues))
 }
 
-/** A range queued for the next fork: rows `s..e` of the transcript it was planned on. */
+/** A range queued for the next compaction: rows `s..e` of the transcript it was planned on. */
 export type Queued = { entry: Entry; s: number; e: number }
 
 const span = (q: { entry: Entry }) => `${q.entry.startId}..${q.entry.endId}`

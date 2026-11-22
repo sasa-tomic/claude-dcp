@@ -44,7 +44,7 @@ export function answeredRequests(rows: readonly Row[]): Request[] {
   return found
 }
 
-/** Whether `next` reused the whole cached prefix of `prev`: nothing before it changed, as a fork, a restart or a new system prompt would. */
+/** Whether `next` reused the whole cached prefix of `prev`: nothing before it changed, as a compaction, a restart or a new system prompt would. */
 const reusesPrefix = (prev: TurnUsage, next: TurnUsage) => next.cache_read_input_tokens >= prev.cache_read_input_tokens + prev.cache_creation_input_tokens
 
 /** Tokens per character of this conversation, measured on the API's own counts: when a request reuses the whole cached prefix of the

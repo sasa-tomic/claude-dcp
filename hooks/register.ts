@@ -1,19 +1,17 @@
-import type { AgentStatus, Hook, Register, RenderElement } from 'claude-code'
-import type {} from '../dispatcher/types'
+import type { Hook, Register, RenderElement, SessionMessage } from 'claude-code'
 
-import { applyCompression, staleCopies } from './apply'
-import { ARCHIVE, OUTPUTS, archiveSession, listArchive, pruneArchive, restoreSession } from './archive'
-import { claudeDir, commands, exec, run } from './platform'
+import { type Compaction, compactionMessages, isMessage, planCompaction, repairPatches } from './apply'
+import { API_REQUEST, claudeDir, commands, exec, run } from './platform'
 import { type CompressArgs, type CompressConfig, type Plan, PlanError, type Queued, UNKNOWN_ID, itemBody, keptOf, keptUserCount, mergeQueue, planCompression } from './compress'
 import { messageRef, tagLine, trailingRef } from './ids'
-import { COMPRESS_TOOL, COMPRESSED_BLOCK_HEADER, DuplicateIdError, type Index, indexRows } from './model'
+import { COMPRESS_TOOL, COMPRESSED_BLOCK_HEADER, DuplicateIdError, type Index, indexRows, tagOf } from './model'
 import { continuePrompt, iterationNudge, limitNudge, MERGE_HINT, prunePrompt, queuedResult, systemPrompt, toolDescription } from './prompts'
 import { answeredRequests, approxTokens, blockReport, formatTokens, historyReport, resolveLimit, rowChars, tokensOf, tokensPerChar, userReport } from './nudges'
 import { isProtected } from './protected'
 import { foldCompressInput, STUB_LIMIT_CHARS, STUB_MAX_CHARS, stopPrompt, stopTier } from './stop'
 import { applyPrunes, callSignature, markPruned, staleReminders, type StrategyConfig } from './strategies'
-import { emptyStats, hashSignature, isAwaitingFirst, recordCall, recordFirstRequest, recordFork, recordTurn, renderStats, savedTokens, type Stats, type TurnUsage } from './stats'
-import { assertAnswered, assertCurrent, parseTranscript, serializeTranscript } from './transcript'
+import { emptyStats, hashSignature, isAwaitingFirst, recordCall, recordCompaction, recordFirstRequest, recordTurn, renderStats, savedTokens, type Stats, type TurnUsage } from './stats'
+import { assertAnswered, assertCurrent, isBoundary, parseTranscript, sinceBoundary, utf8Length } from './transcript'
 import type { Row } from './rows'
 
 export type Dollar = Parameters<Hook<'turn.complete'>>[0]
@@ -24,14 +22,19 @@ type Config = CompressConfig &
     nudgeFrequency: number
     summaryBuffer: boolean
     minRemovedShare: number
-    archiveDays: number
+    outputDays: number
   }
 
 const TOOL_NAME = 'compress'
 const LOG_LINES = 200
 const READ_ATTEMPTS = 10
 const READ_INTERVAL_MS = 500
-const RESUME_DELAY_MS = 1000
+/** The host refuses a prompt submitted from inside a command hook, which holds the turn the prompt would wait for. */
+const SUBMIT_DELAY_MS = 1000
+/** Where compress calls save tool outputs: beside the transcripts, outside any session folder. */
+const OUTPUTS = 'dcp-outputs'
+/** The most bytes one read or one write of the transcript moves: `$.fs.read` and `$.process.run`'s stdin copy at most 4 MiB. */
+const CHUNK_BYTES = 1 << 20
 /** Tool results into a turn after which, over the min limit, the model is reminded to compress what has closed. */
 const ITERATION_NUDGE_AFTER = 15
 
@@ -93,19 +96,16 @@ const readStats = ($: Dollar, id: string) => readSession<Stats>($, id, 'stats', 
 const writeStats = ($: Dollar, id: string, stats: Stats) => writeSession($, id, 'stats', stats)
 const SESSION_FILE = /^(?:dcp-status-(.+)|(.+)\.(?:queue|stats)\.json)$/
 
-/** Deletes the session files and status files of sessions without a transcript, live or archived: Claude Code deletes old
-    transcripts, and pruneArchive deletes archived ones. */
-async function sweepSessions($: Dollar) {
+/** Deletes the session files and status files of sessions without a transcript, which Claude Code deletes when old, and the saved
+    outputs written more than `days` days ago. */
+async function sweepSessions($: Dollar, days: number) {
   const home = await claudeDir($)
   const projects = `${home}/projects`
   const known = new Set<string>()
-  const addTranscripts = async (dir: string) => {
-    for (const file of await $.fs.list(dir)) if (file.kind === 'file' && file.name.endsWith('.jsonl')) known.add(file.name.slice(0, -6))
-  }
   for (const dir of await $.fs.list(projects)) {
     if (dir.kind !== 'dir') continue
-    await addTranscripts(`${projects}/${dir.name}`)
-    if (await $.fs.exists(`${projects}/${dir.name}/${ARCHIVE}`)) await addTranscripts(`${projects}/${dir.name}/${ARCHIVE}`)
+    for (const file of await $.fs.list(`${projects}/${dir.name}`)) if (file.kind === 'file' && file.name.endsWith('.jsonl')) known.add(file.name.slice(0, -6))
+    if (await $.fs.exists(`${projects}/${dir.name}/${OUTPUTS}`)) await run($, (await commands($)).removeOlder(`${projects}/${dir.name}/${OUTPUTS}`, days * 24 * 60))
   }
   const gone = (dir: string, names: string[]) =>
     names.flatMap(name => {
@@ -147,21 +147,66 @@ async function readTranscript($: Dollar, path: string): Promise<Row[]> {
   }
 }
 
-async function writeTranscript($: Dollar, path: string, rows: readonly Row[]) {
-  const { exitCode, stderr } = await exec($, (await commands($)).writeTranscript(path), { stdin: serializeTranscript(rows), timeoutMs: 120_000 })
-  if (exitCode !== 0) throw new Error(`could not write the transcript ${path}: exit ${exitCode}, ${stderr}`)
+/** The transcript's lines from byte `offset` (a line start) to its current end; a line Claude Code is still writing is left out. Read
+    in whole lines, so no read ends inside a character. */
+async function readTail($: Dollar, path: string, offset: number): Promise<string[]> {
+  const lines: string[] = []
+  for (;;) {
+    const text = await $.fs.read(path, { offset, length: CHUNK_BYTES })
+    const whole = text.slice(0, text.lastIndexOf('\n') + 1)
+    if (whole === '') {
+      if (text.length >= CHUNK_BYTES / 4) throw new Error(`${path} has a line of over ${CHUNK_BYTES} bytes at byte ${offset}, longer than one read`)
+      return lines
+    }
+    lines.push(...whole.split('\n').slice(0, -1))
+    offset += utf8Length(whole)
+  }
+}
+
+/** Writes `lines` over the transcript's bytes from `offset`, each as long as the line it replaces, in chunks of whole lines; a chunk
+    without a changed line is not written. Claude Code only appends to the file, so the bytes it may write meanwhile are untouched. */
+async function patchTranscript($: Dollar, path: string, offset: number, old: readonly string[], lines: readonly string[]) {
+  let [at, start, chunk, size, changed] = [offset, offset, '', 0, false]
+  const flush = async () => {
+    if (changed) {
+      const { exitCode, stderr } = await exec($, (await commands($)).patchTranscript(path, start), { stdin: chunk, timeoutMs: 120_000 })
+      if (exitCode !== 0) throw new Error(`could not repair the transcript ${path} at byte ${start}: exit ${exitCode}, ${stderr}`)
+    }
+    ;[start, chunk, size, changed] = [at, '', 0, false]
+  }
+  for (const [i, line] of lines.entries()) {
+    const length = utf8Length(old[i]) + 1
+    if (utf8Length(line) + 1 !== length) throw new Error(`a repaired transcript line would change length: ${old[i].slice(0, 200)}`)
+    if (size > 0 && size + length > CHUNK_BYTES) await flush()
+    chunk += `${line}\n`
+    size += length
+    changed ||= line !== old[i]
+    at += length
+  }
+  await flush()
 }
 
 /** Thrown by a `readWhen` check when the transcript has not caught up with the session yet; any other error ends the wait.
     Seen by the model as a plain refusal once the attempts run out. */
 class LagError extends Error {}
 
+/** The rows of the conversation as it stands: those after the last compaction's boundary, which the compaction wrote again. */
 async function loadTranscript($: Dollar): Promise<{ rows: Row[]; path: string }> {
   const id = await $.session.id()
   const path = await findTranscript($, id)
   if (!path) throw new LagError(`no transcript found for session ${id}`)
-  return { rows: await readTranscript($, path), path }
+  return { rows: sinceBoundary(await readTranscript($, path)), path }
 }
+
+/** Waits until the transcript passes `assert`, a check that it caught up with the session: each failure is a lag until the attempts run out. */
+const caughtUp = ($: Dollar, assert: (rows: Row[], path: string) => void) =>
+  readWhen($, (rows, path) => {
+    try {
+      assert(rows, path)
+    } catch (err) {
+      throw new LagError((err as Error).message)
+    }
+  })
 
 /** Reads until `ready` holds (the file is written asynchronously), throwing the last failure after the attempts. */
 async function readWhen<T>($: Dollar, ready: (rows: Row[], path: string) => T): Promise<T> {
@@ -177,11 +222,10 @@ async function readWhen<T>($: Dollar, ready: (rows: Row[], path: string) => T): 
 }
 
 /** `applyPending`: a compress call queued ranges, so the next model request of the turn stops the turn to apply them.
-    `stopped`: the turn was stopped for that; its end forks and continues the work in the fork.
-    `ran`: the ids of the turn's tool calls, whose results the transcript must hold before a fork copies it.
-    `turns`: main-loop turns started in this process; a fork made before the latest one lacks its work.
-    `forking`: the fork awaiting its idle-time resume hook; a second fork would race it.
-    `ending`: the Stop hook held the turn back to ask for a compress; the turn has no work left, so its compression forks at its end. */
+    `stopped`: the turn was stopped for that; its end applies them and continues the work with a prompt.
+    `ran`: the ids of the turn's tool calls, whose results the transcript must hold before the compaction runs over it.
+    `compacting`: this plugin's own compaction, running: whether it must happen whatever it saves, and what its hook applied.
+    `ending`: the Stop hook held the turn back to ask for a compress; the turn has no work left, so its compression applies at its end. */
 type State = {
   nextRef: number
   seeded: boolean
@@ -192,8 +236,7 @@ type State = {
   applyPending: boolean
   stopped: boolean
   ran: string[]
-  turns: number
-  forking: { from: string; to: string; turns: number; current: (rows: Row[], path: string) => void; forced: boolean; then?: (removed: string) => Promise<unknown> } | null
+  compacting: { forced: boolean; applied?: Applied } | null
   pruning: boolean
   ending: boolean
   active: boolean
@@ -218,7 +261,7 @@ function maxLimit(config: Config, window: number, idx: Index, scale: number): nu
   return resolveLimit(config.maxContextLimit, window) + buffer
 }
 
-/** The engine's context figure is the old session's until the first request after a fork; nothing is decided on it then. */
+/** The engine's context figure is the old session's until the first request after a compaction; nothing is decided on it then. */
 async function figuresStale($: Dollar): Promise<boolean> {
   return isAwaitingFirst(await readStats($, await $.session.id()))
 }
@@ -269,7 +312,7 @@ async function stopReason($: Dollar, config: Config, state: State): Promise<stri
   return [stopPrompt(tier, COMPRESS_TOOL), advice].filter(part => part.length > 0).join('\n\n')
 }
 
-/** Validates the call against the transcript and queues its ranges for the next fork, folded into those queued before. */
+/** Validates the call against the transcript and queues its ranges for the next compaction, folded into those queued before. */
 async function queueCompress($: Dollar, config: Config, state: State, args: CompressArgs): Promise<string> {
   const plans = await readWhen($, (rows, path) => {
     try {
@@ -283,7 +326,7 @@ async function queueCompress($: Dollar, config: Config, state: State, args: Comp
   const { queue, notes } = mergeQueue(await readQueue($, id), plans)
   await writeQueue($, id, queue)
   Object.assign(state, { sinceNudge: Infinity, queuedThisTurn: true, applyPending: true })
-  return queuedResult(plans.filter(p => queue.some(q => q.entry === p.entry)).reduce((n, p) => n + p.messageCount, 0), notes, await agentsBusy($))
+  return queuedResult(plans.filter(p => queue.some(q => q.entry === p.entry)).reduce((n, p) => n + p.messageCount, 0), notes)
 }
 
 /** Under the min limit nothing is paraphrased: a range may only be dropped, with a stub for a summary, and may not cover a block,
@@ -301,147 +344,145 @@ async function assertStubsUnderMin($: Dollar, config: Config, args: CompressArgs
 /** The id of Claude Code's auto-memory section in the system prompt (verified on 2.1.316); absent when auto memory is off. */
 const MEMORY_SECTION = 'memory'
 
-const BUSY_STATUSES: AgentStatus[] = ['pending', 'running', 'waiting']
-
-// the fork moves the old session's folder, which holds the subagents' transcripts: wait until none is working
-async function agentsBusy($: Dollar) {
-  return (await $.agent.list()).some(a => BUSY_STATUSES.includes(a.status))
-}
-
-/** Whether a fork that removes `removed` characters is worth the cache rewrite it causes: everything from its first change on is written again. */
+/** Whether a compaction that removes `removed` characters is worth the cache rewrite it causes: everything from its first change on is written again. */
 const paysForRewrite = (config: Config, removed: number, rewritten: number) => removed >= config.minRemovedShare * rewritten
 
 /** Characters in tokens at the conversation's measured rate; in characters while it has no rate yet. */
 const sized = (chars: number, scale: number | undefined) => (scale === undefined ? `${chars} characters` : approxTokens(tokensOf(chars, scale)))
 
 /** `removed` and `rewritten` are characters; `scale` is undefined while the conversation has no rate to turn them into tokens. */
-type Draft = { idx: Index; plans: Plan[]; pruned: Set<string>; out: Row[]; scale: number | undefined; removed: number; rewritten: number }
+type Draft = { idx: Index; plans: Plan[]; pruned: Set<string>; compaction: Compaction; scale: number | undefined; removed: number; rewritten: number }
 
-/** The transcript as the fork would write it, with what it removes and what it makes the cache rewrite: everything from its first change on. */
-function draftFork(rows: readonly Row[], path: string, queued: readonly Queued[], config: Config, to: string): Draft {
+/** The compaction of the queue and the strategies, with what it removes and what it makes the cache rewrite: everything from its first change on. */
+function draftCompaction(rows: readonly Row[], path: string, queued: readonly Queued[], config: Config): Draft {
   const idx = indexRows(rows)
   const plans = planCompression(rows, idx, { topic: 'queued', content: queued.map(q => q.entry) }, config, outputsDir(path))
   const pruned = markPruned(idx, config)
-  const out = applyCompression(applyPrunes(rows, idx, pruned), idx, plans, { sessionId: to, newUuid: () => crypto.randomUUID() })
-  const firstChanged = Math.min(...plans.map(p => p.s), ...idx.calls.filter(c => pruned.has(c.id)).map(c => c.useRow), ...staleCopies(rows), ...staleReminders(rows))
-  return { idx, plans, pruned, out, scale: tokensPerChar(rows), removed: rowChars(rows) - rowChars(out), rewritten: rowChars(out.slice(firstChanged)) }
+  const compaction = planCompaction(rows, applyPrunes(rows, idx, pruned), plans, idx.maxBlockId + 1)
+  const out = compaction.rows
+  return { idx, plans, pruned, compaction, scale: tokensPerChar(rows), removed: rowChars(rows) - rowChars(out), rewritten: rowChars(out.slice(compaction.firstChanged)) }
 }
 
-/** Whether a fork is worth making now: it removes enough for its cache rewrite, or the context is over the max, which needs the rate
-    the summaries are sized by. Logs why it waits otherwise. */
-async function forkPays($: Dollar, config: Config, draft: Draft): Promise<boolean> {
+/** Whether a compaction is worth making now: it removes enough for its cache rewrite, or the context is over the max, which needs the
+    rate the summaries are sized by. Logs why it waits otherwise. */
+async function compactionPays($: Dollar, config: Config, draft: Draft): Promise<boolean> {
   const { context } = await $.session.usage()
   if (context.tokens === undefined) throw new Error('no request has been answered yet, so the size of the context is unknown')
   if (paysForRewrite(config, draft.removed, draft.rewritten) || (draft.scale !== undefined && context.tokens > maxLimit(config, context.window, draft.idx, draft.scale))) return true
-  await log($, `fork waits: it would remove ${sized(draft.removed, draft.scale)} and make the cache rewrite ${sized(draft.rewritten, draft.scale)} (minRemovedShare ${config.minRemovedShare})`)
+  await log($, `compaction waits: it would remove ${sized(draft.removed, draft.scale)} and make the cache rewrite ${sized(draft.rewritten, draft.scale)} (minRemovedShare ${config.minRemovedShare})`)
 
   return false
 }
 
-/** One pending switch per session. The idle-time resume hook reads the latest completed turn and queue. */
-async function forkQueued($: Dollar, state: State, turns: number, current: (rows: Row[], path: string) => void, forced: boolean, then?: (removed: string) => Promise<unknown>): Promise<boolean> {
-  const from = await $.session.id()
-  if (state.forking) {
-    if (state.forking.from !== from) throw new Error(`pending fork belongs to ${state.forking.from}, not ${from}`)
-    Object.assign(state.forking, { turns, current, forced: state.forking.forced || forced, then })
-    return true
-  }
-  const pending: NonNullable<State['forking']> = { from, to: crypto.randomUUID(), turns, current, forced, then }
-  state.forking = pending
-  $.clock.after(RESUME_DELAY_MS, async () => {
-    try {
-      await $.dcpDispatch.resume({ sessionId: pending.to })
-    } catch (err) {
-      if (state.forking === pending) state.forking = null
-      await report($, err)
-    }
+/** What the session.compact hook decided, for the caller of `$.session.compact` to finish: the draft it applied, and where the
+    transcript ended before it, which the compaction appends to. */
+type Applied = { draft: Draft; path: string; size: number; before: number; messages: number }
+
+/** The session.compact hook's answer to this plugin's own compaction: the transcript once it holds every message the engine hands
+    over, compacted as the queue and the strategies say, or skipped when that does not pay and is not `forced`. */
+async function answerCompaction($: Dollar, config: Config, state: State, messages: readonly SessionMessage[]) {
+  const forced = state.compacting!.forced
+  const { rows, path } = await readWhen($, (rows, path) => {
+    const known = new Set(rows.map(r => r.uuid))
+    const missing = messages.filter(m => !known.has(m.handle))
+    if (missing.length > 0) throw new LagError(`${path} does not yet hold ${missing.length} of the messages the compaction runs over (${missing[0].handle}…); it lags the session`)
+    return { rows, path }
   })
-  return true
+  const draft = draftCompaction(rows, path, await readQueue($, await $.session.id()), config)
+  if (!forced && !(await compactionPays($, config, draft))) return { skip: 'dcp: the queued compression does not pay for its cache rewrite yet' }
+  const out = compactionMessages(messages, rows, draft.compaction)
+  const saves = draft.plans.flatMap(p => p.saves)
+  if (saves.length > 0) await run($, (await commands($)).mkdir(outputsDir(path)))
+  for (const { path: file, text } of saves) await $.fs.write(file, text)
+  const { context } = await $.session.usage()
+  state.compacting!.applied = { draft, path, size: (await $.fs.stat(path)).size, before: context.tokens!, messages: out.length }
+
+  return { messages: out }
 }
 
-/** Called only inside the host's idle-time command dispatch, never from a turn-complete hook. */
-async function resumeFork($: Dollar, config: Config, state: State, next: () => Promise<unknown>) {
-  const fork = state.forking!
-  const { from, to, turns, current, forced, then } = fork
-  const assertIdle = async () => {
-    const id = await $.session.id()
-    if (id !== from || state.turns !== turns) throw new Error(`fork ${to} refused: session ${id}, turn ${state.turns}; expected ${from}, completed turn ${turns}; source transcript and queue retained`)
-  }
+/** Applies the queue through the engine's compaction, then repairs what it wrote and records it. Returns what it removed, or undefined
+    when the compaction did not happen. Only between turns: the engine refuses a compaction while one runs. */
+async function applyQueued($: Dollar, config: Config, state: State, forced: boolean): Promise<string | undefined> {
+  const from = await $.session.id()
+  state.compacting = { forced }
+  let applied: Applied | undefined
   try {
-    await assertIdle()
-    if (await agentsBusy($)) throw new Error(`fork ${to} refused: a background agent is working; source transcript and queue retained`)
-    const { rows, path } = await readWhen($, (rows, path) => {
-      try {
-        current(rows, path)
-      } catch (err) {
-        throw new LagError((err as Error).message)
-      }
-      return { rows, path }
-    })
-    const draft = draftFork(rows, path, await readQueue($, from), config, to)
-    if (!forced && !(await forkPays($, config, draft))) return {}
-    const { idx, plans, pruned, out, scale, removed, rewritten } = draft
-    const { context } = await $.session.usage()
-    const dir = path.slice(0, path.lastIndexOf('/'))
-    const saves = plans.flatMap(p => p.saves)
-    if (saves.length > 0) await run($, (await commands($)).mkdir(outputsDir(path)))
-    for (const { path: file, text } of saves) await $.fs.write(file, text)
-    await writeTranscript($, `${dir}/${to}.jsonl`, out)
-    const gone = idx.calls.filter(c => plans.some(p => c.useRow >= p.s && c.useRow <= p.e) && !isProtected(c.name, c.input, config.protectedTools, config.protectedFilePatterns)).map(c => hashSignature(callSignature(c.name, c.input)))
-    const estimated = scale === undefined ? undefined : tokensOf(removed, scale)
-    const stats = recordFork(await readStats($, from), { before: context.tokens!, estimated, copied: out.length, gone })
-    await writeStats($, to, stats)
-    const delta = `${sized(Math.abs(removed), scale)} ${removed >= 0 ? 'removed' : 'added'}`
-    const pending = `${delta} (estimated; measured at the next reply)`
-    await log($, `forked ${from} -> ${to}: ${plans.length} ranges compressed, ${pruned.size} tool calls pruned, ${pending}, cache rewrite ${sized(rewritten, scale)}; resuming`)
-    const draftText = (await $.prompt.read()).text
-    await assertIdle()
-    const result = await next()
-    const id = await $.session.id()
-    if (id !== to) throw new Error(`switch to ${to} did not happen; session is ${id}`)
-    // Work may already have run in the fork when next returns. Never roll back or delete it.
-    state.forking = null
-    if (draftText.length > 0) {
-      const after = (await $.prompt.read()).text
-      if (after.length > 0 && after !== draftText) await report($, new Error(`draft changed during the switch; newer text retained; unsent draft before the switch was: ${draftText}`))
-      else if (after.length === 0) {
-        const { isFilled, refusal } = await $.prompt.fill({ text: draftText, mode: 'append' })
-        if (!isFilled) throw new Error(`could not put the unsent draft back after the switch (${refusal ?? 'refused by a hook'}); it was: ${draftText}`)
-      }
+    const result = await $.session.compact()
+    applied = state.compacting.applied
+    if ('skip' in result && result.skip !== undefined) {
+      if (applied) throw new Error(`the compaction was skipped after dcp answered it: ${result.skip}`)
+      // a forced compaction ends a turn stopped for it, whose work then has nothing to continue it
+      if (forced) throw new Error(`the compaction was refused, so the queued compressions wait for the next turn end: ${result.skip}`)
+      await log($, `compaction skipped: ${result.skip}`)
+      return undefined
     }
-    const jobs = await archiveSession($, dir, from, to)
-    const deleted = await pruneArchive($, dir, config.archiveDays)
-    await run($, (await commands($)).remove([await statusFile($, from), await sessionFile($, from, 'queue')]))
-    await log($, `now in ${id}, forked from ${from}, which is archived (${deleted} older archived session(s) deleted); background jobs now resuming ${to}: ${jobs.join(', ') || 'none'}`)
-    await $.ui.toast(`dcp: compressed ${plans.length} range(s), pruned ${pruned.size} tool call(s): ${pending}`)
-    await pin($, state, `${removed >= 0 ? 'compressed' : 'grew'} ${sized(Math.abs(removed), scale)} (estimate)`)
-    if (then) $.clock.after(0, async () => { await reported($, () => then(delta)) })
-    return result
+    if (!applied) throw new Error('the compaction ran without dcp answering it: another plugin took it over, so the queue no longer matches the conversation')
   } finally {
-    if (state.forking === fork) state.forking = null
+    state.compacting = null
   }
+  const { draft, path, size, before, messages } = applied
+  // the conversation no longer holds the queue's ranges, whether or not the repair below succeeds
+  await writeQueue($, from, [])
+  const kept = await repairTranscript($, path, size, messages)
+  const { plans, pruned, removed, rewritten, scale, idx } = draft
+  const gone = idx.calls.filter(c => plans.some(p => c.useRow >= p.s && c.useRow <= p.e) && !isProtected(c.name, c.input, config.protectedTools, config.protectedFilePatterns)).map(c => hashSignature(callSignature(c.name, c.input)))
+  const estimated = scale === undefined ? undefined : tokensOf(removed, scale)
+  await writeStats($, from, recordCompaction(await readStats($, from), { before, estimated, copied: kept, gone }))
+  const delta = `${sized(Math.abs(removed), scale)} ${removed >= 0 ? 'removed' : 'added'}`
+  await log($, `compacted ${from}: ${plans.length} ranges compressed, ${pruned.size} tool calls pruned, ${delta} (estimated; measured at the next reply), cache rewrite ${sized(rewritten, scale)}`)
+  await $.ui.toast(`dcp: compressed ${plans.length} range(s), pruned ${pruned.size} tool call(s): ${delta} (estimated)`)
+  await pin($, state, `${removed >= 0 ? 'compressed' : 'grew'} ${sized(Math.abs(removed), scale)} (estimate)`)
+
+  return delta
 }
 
-/** Whether the turn should stop before its next request so the queued compressions apply now: no subagent works, and the fork pays.
+/** Repairs the rows the compaction wrote after byte `size` of the transcript (see repairPatches), once its `messages` are all there:
+    those from its boundary to its last message, not what the session appended after them meanwhile. Returns how many rows that is. */
+async function repairTranscript($: Dollar, path: string, size: number, messages: number): Promise<number> {
+  const { lines, start, end } = await (async () => {
+    for (let attempt = 1; ; attempt++) {
+      const lines = await readTail($, path, size)
+      const rows = lines.map(line => JSON.parse(line))
+      const start = rows.findIndex(isBoundary)
+      const last = start < 0 ? [] : rows.slice(start + 1).flatMap((row, i) => (isMessage(row) ? [i] : []))
+      if (last.length >= messages) return { lines, start, end: start + 1 + last[messages - 1] + 1 }
+      if (attempt === READ_ATTEMPTS) throw new Error(`${path} holds ${start < 0 ? 'no compaction boundary' : `${last.length} of the ${messages} messages of the compaction`} after byte ${size}`)
+      await $.clock.sleep(READ_INTERVAL_MS)
+    }
+  })()
+  const boundary = JSON.parse(lines[start]).uuid
+  const all = await readTranscript($, path)
+  const earlier = all.slice(0, all.findIndex(r => r.uuid === boundary))
+  if (earlier.length === all.length) throw new Error(`${path} lost the compaction boundary ${boundary} while it was read`)
+  const before = { uuids: new Set(earlier.map(r => r.uuid).filter(Boolean)), ids: new Set(earlier.flatMap(r => (r.type === 'assistant' && r.message?.id ? [r.message.id] : []))) }
+  const written = lines.slice(start + 1, end)
+  const fixed = [...written]
+  for (const { line, at, text } of repairPatches(written, before, () => crypto.randomUUID().replaceAll('-', ''))) fixed[line] = fixed[line].slice(0, at) + text + fixed[line].slice(at + text.length)
+  const offset = size + lines.slice(0, start + 1).reduce((n, line) => n + utf8Length(line) + 1, 0)
+  await patchTranscript($, path, offset, written, fixed)
+
+  return written.filter(line => !line.startsWith(API_REQUEST)).length
+}
+
+/** Whether the turn should stop before its next request so the queued compressions apply now: the compaction pays.
     Judged on the transcript as it stands, which may lag the latest tool results; they weigh little against the ranges. */
-async function stopForFork($: Dollar, config: Config, state: State): Promise<boolean> {
-  if (state.forking || (await agentsBusy($))) return false
+async function stopForCompaction($: Dollar, config: Config): Promise<boolean> {
   const { rows, path } = await loadTranscript($)
-  return forkPays($, config, draftFork(rows, path, await readQueue($, await $.session.id()), config, 'draft'))
+  return compactionPays($, config, draftCompaction(rows, path, await readQueue($, await $.session.id()), config))
 }
 
-/** The usage of the first request the model answered after a fork: the first one beyond the rows the fork copied. */
+/** The usage of the first request the model answered after a compaction: the first one beyond the rows the compaction wrote. */
 async function firstRequestAfter($: Dollar, copied: number): Promise<TurnUsage> {
   return readWhen($, rows => {
     const request = answeredRequests(rows).find(r => r.first >= copied)
-    if (request === undefined) throw new LagError(`no answered request after the ${copied} rows the fork copied`)
+    if (request === undefined) throw new LagError(`no answered request after the ${copied} rows the compaction wrote`)
 
     return request.usage
   })
 }
 
 /** Adds the finished turn to the lineage's stats; a turn that counted nothing (an interrupt, an API error) has no usage.
-    The first turn after a fork also settles what that fork removed, from its first request. */
+    The first turn after a compaction also settles what it removed, from its first request. */
 async function recordTurnStats($: Dollar, usage: TurnUsage | undefined) {
   const { context } = await $.session.usage()
   if (usage === undefined || context.tokens === undefined) return
@@ -511,7 +552,10 @@ async function allocateRef($: Dollar, state: State): Promise<string> {
     const id = await $.session.id()
     const path = await findTranscript($, id)
     if (path) {
-      state.nextRef = Math.max(state.nextRef, indexRows(await readTranscript($, path)).maxMessageRef)
+      // ids a compaction dropped stay taken: the model may still quote them
+      const rows = await readTranscript($, path)
+      const taken = rows.flatMap(row => [tagOf(row)].filter(ref => ref?.startsWith('m')).map(ref => Number(ref!.slice(1))))
+      state.nextRef = Math.max(state.nextRef, indexRows(sinceBoundary(rows)).maxMessageRef, ...taken)
       state.seeded = true
     } else await log($, `no transcript for session ${id} yet: numbering messages from ${state.nextRef + 1}`)
   }
@@ -539,21 +583,11 @@ async function sharedSessionError($: Dollar): Promise<string | undefined> {
 }
 
 /** A `-p` or SDK run never uses the compressed session, so it pays no tokens for dcp unless DCP_HEADLESS=1 asks for it. */
-async function startSession($: Dollar, state: State, isInteractive: boolean) {
+async function startSession($: Dollar, config: Config, state: State, isInteractive: boolean) {
   state.active = false
   if (!isInteractive && (await $.env.get('DCP_HEADLESS')) !== '1') return
-  try {
-    const failure = await $.dcpDispatch.failure({ sessionId: await $.session.id() })
-    if (failure !== null) throw new Error(failure)
-  } catch (err) {
-    const error = new Error(`dcp-dispatcher startup check failed: ${err instanceof Error ? err.message : String(err)}; see README.md#install`)
-    await report($, error)
-    throw error
-  }
   state.active = true
   resetTurn(state)
-  await $.command.register({ name: 'dcp-archive', description: 'List sessions dcp archived after compressing' })
-  await $.command.register({ name: 'dcp-restore', description: 'Restore an archived session for /resume', argumentHint: '<session id>' })
   await $.command.register({ name: 'dcp-prune', description: 'Ask the model to compress closed work now', argumentHint: '[hint]' })
   await $.command.register({ name: 'dcp-stats', description: 'Show tokens dcp removed and the cache rewrites it caused' })
   await $.tool.register({
@@ -562,15 +596,15 @@ async function startSession($: Dollar, state: State, isInteractive: boolean) {
     inputSchema: INPUT_SCHEMA,
     isDeferred: false,
   })
-  await reported($, () => sweepSessions($))
+  await reported($, () => sweepSessions($, config.outputDays))
 }
 
 export const register: Register = (on, options) => {
   const config = options as unknown as Config
-  const state: State = { nextRef: 0, seeded: false, allocating: Promise.resolve(), toolsThisTurn: 0, sinceNudge: Infinity, queuedThisTurn: false, applyPending: false, stopped: false, ran: [], turns: 0, forking: null, pruning: false, ending: false, active: false, status: undefined }
+  const state: State = { nextRef: 0, seeded: false, allocating: Promise.resolve(), toolsThisTurn: 0, sinceNudge: Infinity, queuedThisTurn: false, applyPending: false, stopped: false, ran: [], compacting: null, pruning: false, ending: false, active: false, status: undefined }
 
   on('session.start', async ($, e, next) => {
-    await startSession($, state, e.isInteractive)
+    await startSession($, config, state, e.isInteractive)
 
     return next(e)
   })
@@ -616,35 +650,17 @@ export const register: Register = (on, options) => {
     return { ...result, context: [...(result.context ?? []), ...nudges, tagLine(await nextMessageRef($, state)).trim()] }
   })
 
-  // $.command.run queues until idle. Check here, not before queueing or after it returns (a turn in the fork can delay that return).
-  on('command.run', { command: 'resume' }, async ($, e, next) => {
-    const fork = state.forking
-    if (fork === null || e.args.trim() !== fork.to) return next(e)
-    try {
-      return await resumeFork($, config, state, () => next(e)) as Awaited<ReturnType<typeof next>>
-    } catch (err) {
-      // A thrown command hook is skipped by the host: answer explicitly so a refused fork cannot resume.
-      await report($, err)
-      return {}
+  // This plugin's own compaction is answered here; any other (`/compact`, the engine's threshold) replaces the conversation with a summary
+  // the queue knows nothing of, so the queue goes.
+  on('session.compact', async ($, e, next) => {
+    if (!state.active || e.agentId !== undefined) return next(e)
+    if (state.compacting === null) {
+      const result = await next(e)
+      if (!('skip' in result && result.skip !== undefined)) await reported($, async () => writeQueue($, await $.session.id(), []))
+      return result
     }
-  }).catch(async ($, e, next) => {
-    const fork = state.forking
-    if (fork === null || e.args.trim() !== fork.to) return undefined
-    state.forking = null
-    await report($, new Error(`resume hook ${next.error.kind}: ${next.error.message ?? 'no error message supplied by the host'}`))
-    return {}
+    return reported($, () => answerCompaction($, config, state, e.messages))
   })
-
-  on('command.run', { command: 'dcp-archive' }, async $ => answer($, async () => listArchive($, await projectDir($))))
-
-  on('command.run', { command: 'dcp-restore' }, async ($, e) =>
-    answer($, async () => {
-      const id = e.args.trim()
-      await restoreSession($, await projectDir($), id)
-
-      return `Restored ${id}. Open it with /resume.`
-    }),
-  )
 
   on('command.run', { command: 'dcp-prune' }, async ($, e) =>
     answer($, async () => {
@@ -652,8 +668,7 @@ export const register: Register = (on, options) => {
       const { context } = await $.session.usage()
       const overMax = context.tokens !== undefined && context.tokens > resolveLimit(config.maxContextLimit, context.window)
       const hint = e.args.trim() || (overMax ? MERGE_HINT : '')
-      // the host refuses a submit from inside this hook, which holds the turn the prompt would wait for
-      $.clock.after(RESUME_DELAY_MS, async () => {
+      $.clock.after(SUBMIT_DELAY_MS, async () => {
         try {
           await submitOwn($, state, prunePrompt(COMPRESS_TOOL, hint))
         } catch (err) {
@@ -698,30 +713,14 @@ export const register: Register = (on, options) => {
     return block === undefined ? result : { ...result, block }
   })
 
-  // A compression queued mid-turn is applied before the next request: the turn is stopped there, and its end forks, switches and
-  // continues the work in the fork with a prompt. The transcript holds the turn's last tool results only once the turn has ended, so
-  // the fork waits for that. Without this the context would only shrink when the turn ends, however long it runs.
-  on('turn.start', async ($, e, next) => {
-    if (e.agentId === undefined) {
-      state.turns++
-      const fork = state.forking
-      if (fork !== null) {
-        const failure = await $.dcpDispatch.failure({ sessionId: fork.to })
-        if (failure !== null) {
-          state.forking = null
-          await report($, new Error(`dispatch to ${fork.to} failed: ${failure}; source transcript and queue retained`))
-        }
-      }
-    }
-
-    return next(e)
-  })
-
+  // A compression queued mid-turn is applied before the next request: the turn is stopped there, and its end compacts and continues the
+  // work with a prompt. The transcript holds the turn's last tool results only once the turn has ended, so the compaction waits for that.
+  // Without this the context would only shrink when the turn ends, however long it runs.
   on('turn.step', async function* ($, e, next) {
-    // a /dcp-prune turn, or one the Stop hook held back, forks at its end: it has no task to continue
+    // a /dcp-prune turn, or one the Stop hook held back, compacts at its end: it has no task to continue
     if (!state.active || e.agentId !== undefined || !state.applyPending || state.pruning || state.ending) return yield* next(e)
     state.applyPending = false
-    if (!(await reported($, () => stopForFork($, config, state)))) return yield* next(e)
+    if (!(await reported($, () => stopForCompaction($, config)))) return yield* next(e)
     state.stopped = true
     await $.turn.abort({ turnId: e.turnId })
 
@@ -729,7 +728,6 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.complete', async ($, e, next) => {
-    const turns = state.turns // before any await, so a turn that starts meanwhile is seen as newer than the fork
     const result = await next(e)
     if (!state.active || e.agentId !== undefined || next.signal.aborted) return result
     await reported($, () => recordTurnStats($, e.usage))
@@ -737,15 +735,21 @@ export const register: Register = (on, options) => {
     if (state.stopped) {
       state.stopped = false
       const ran = state.ran
-      await reported($, () => forkQueued($, state, turns, (rows, path) => assertAnswered(rows, ran, path), true, removed => submitOwn($, state, continuePrompt(removed))))
+      await reported($, async () => {
+        await caughtUp($, (rows, path) => assertAnswered(rows, ran, path))
+        const removed = await applyQueued($, config, state, true)
+        if (removed !== undefined) await submitOwn($, state, continuePrompt(removed))
+      })
       return result
     }
     if (e.reason !== 'answer') return result
     const forced = state.pruning
     state.pruning = false
     if ((await readQueue($, await $.session.id())).length === 0) return result
-    if (await agentsBusy($)) return result
-    await reported($, () => forkQueued($, state, turns, (rows, path) => assertCurrent(rows, e.answer, path), forced))
+    await reported($, async () => {
+      await caughtUp($, (rows, path) => assertCurrent(rows, e.answer, path))
+      await applyQueued($, config, state, forced)
+    })
 
     return result
   })

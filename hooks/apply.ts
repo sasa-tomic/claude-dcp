@@ -1,9 +1,8 @@
+import type { SessionMessage } from 'claude-code'
 import type { Plan } from './compress'
 import { tagLine } from './ids'
-import { COMPRESSED_BLOCK_HEADER, type Index, indexRows, isQueuedCommand, tagOf } from './model'
+import { COMPRESSED_BLOCK_HEADER, assistantText, blockText, isQueuedCommand, tagOf } from './model'
 import type { Row } from './rows'
-
-const SUMMARY_ROW_FIELDS = ['isSidechain', 'userType', 'entrypoint', 'cwd', 'version', 'gitBranch', 'timestamp'] as const
 
 export function wrapCompressedSummary(blockId: number, summary: string): string {
   const footer = tagLine(`b${blockId}`)
@@ -11,146 +10,174 @@ export function wrapCompressedSummary(blockId: number, summary: string): string 
   return body.length === 0 ? `${COMPRESSED_BLOCK_HEADER}\n${footer}` : `${COMPRESSED_BLOCK_HEADER}\n${body}\n\n${footer}`
 }
 
-// The system rows that only print a status line in the scrollback; the model never sees them. Cron fires and compaction boundaries are system
-// rows Claude Code reads back and stay.
-const STATUS_LINES = new Set(['turn_duration', 'away_summary', 'local_command', 'informational'])
+export const isMessage = (row: Row) => row.type === 'user' || row.type === 'assistant'
 
-// Rows that go with the conversation: messages, task notifications a turn took in, this plugin's id tags, the token-count reminders, which
-// are stale as soon as the next one arrives, and status lines. Other attachments (skill and tool listings, instructions, environment, memory)
-// are state Claude Code supplies and stay, less the copies staleCopies finds superseded.
-const isRemovable = (row: Row) =>
-  row.type === 'user' ||
-  row.type === 'assistant' ||
-  isQueuedCommand(row) ||
-  tagOf(row) !== null ||
-  (row.type === 'attachment' && row.attachment?.type === 'total_tokens_reminder') ||
-  (row.type === 'system' && STATUS_LINES.has(row.subtype))
+/** What the compaction makes of the transcript's message rows, by row: absent, the message stays as Claude Code has it, with the rows
+    after it that it owns (attachments); else the messages built in its place, none to drop it. `rows` is the transcript as it would read
+    after, to size it; `firstChanged` the first row whose message changes, from which on the cache is written again. */
+export type Compaction = { fates: Map<number, SessionMessage[]>; rows: Row[]; firstChanged: number }
 
-// The key under which a later attachment supersedes an earlier one: a memory file (CLAUDE.md) by its path, as Claude Code attaches the whole file
-// again on resume and on entering its directory and only the newest copy is current; any other attachment by the body the model is sent, as an
-// identical later copy repeats it. Queued commands and this plugin's id tags are conversation, not state, and never qualify.
-const supersedeKey = (row: Row): string | null => {
-  if (row.type !== 'attachment' || isQueuedCommand(row) || tagOf(row) !== null) return null
-  if (row.attachment?.type === 'nested_memory') return `memory:${row.attachment.path}`
-  return row.rendered ? JSON.stringify(row.rendered) : null
+/** The message row each row belongs to: itself, or for any other row (an attachment) the message row before it; -1 before the first. */
+function owners(rows: readonly Row[]): number[] {
+  let last = -1
+  return rows.map((row, i) => (isMessage(row) ? (last = i) : last))
 }
 
-/** Attachments a later one supersedes: older copies of a memory file and repeats of an identical attachment; the newest stays. */
-export function staleCopies(rows: readonly Row[]): number[] {
-  const newest = new Map<string, number>()
-  rows.forEach((row, i) => {
-    const key = supersedeKey(row)
-    if (key !== null) newest.set(key, i)
-  })
-  return rows.flatMap((row, i) => {
-    const key = supersedeKey(row)
-    return key !== null && newest.get(key) !== i ? [i] : []
-  })
-}
-
-const CRON_CARRY = 'session_cron_carry'
-const isCronCarry = (row: Row) => row.type === 'attachment' && row.attachment?.type === CRON_CARRY
-
-/** Claude Code re-arms a session's crons on resume from its CronCreate calls less its CronDelete ones, and from the last
-    session_cron_carry note. The note the fork writes when it removes such calls: the previous note's tasks plus the crons the removed
-    calls made, less the ended ones; null when it removes none. */
-export function cronCarry(rows: readonly Row[], idx: Index, removed: ReadonlySet<number>): Row | null {
-  const gone = idx.calls.filter(c => removed.has(c.useRow) && !c.isError && (c.name === 'CronCreate' || c.name === 'CronDelete'))
-  if (gone.length === 0) return null
-  const notes = rows.filter(isCronCarry).map(r => r.attachment)
-  const ended = new Set<string>([...notes.flatMap(n => n.ended ?? []), ...idx.calls.filter(c => c.name === 'CronDelete' && !c.isError).map(c => c.input.id)])
-  const made = gone.flatMap(c => {
-    const result = rows[c.resultRow!].toolUseResult
-    if (c.name !== 'CronCreate' || result.durable === true) return []
-    const createdAt = Date.parse(rows[c.useRow].timestamp)
-    if (typeof result.id !== 'string' || Number.isNaN(createdAt)) throw new Error(`CronCreate ${c.id} at row ${c.useRow} has no job id or timestamp to carry: ${JSON.stringify(result)}`)
-    return [{ id: result.id, cron: c.input.cron, prompt: c.input.prompt, createdAt, recurring: result.recurring === true }]
-  })
-  const tasks = [...(notes.at(-1)?.tasks ?? []), ...made].filter(t => !ended.has(t.id))
-
-  return { ...notes.at(-1), type: CRON_CARRY, tasks, ended: [...ended] }
-}
-
-export type ApplyContext = { sessionId: string; newUuid: () => string }
-
-/** Replaces each planned range with one summary user row and drops superseded attachments, relinking the parentUuid chain and leafUuid checkpoints; rows are never mutated.
-    When it removes cron calls, one cron carry note replaces the earlier ones. Throws when the result would not index: a fork that
-    breaks the transcript fails here, with the session untouched, instead of failing every hook of the fork it switched to. */
-export function applyCompression(rows: readonly Row[], idx: Index, plans: readonly Plan[], ctx: ApplyContext): Row[] {
-  const out = compressRows(rows, idx, plans, ctx)
-  try {
-    indexRows(out)
-  } catch (err) {
-    throw new Error(`the compressed transcript would not index: ${(err as Error).message}`)
+/** A message built anew from `edited`'s rows `group`: one assistant message's rows, or one user row. */
+function built(edited: readonly Row[], group: readonly number[]): SessionMessage {
+  const first = edited[group[0]]
+  if (first.type === 'assistant') {
+    const blocks = group.flatMap(i => (Array.isArray(edited[i].message.content) ? edited[i].message.content : []))
+    const toolUses = blocks.filter((b: Row) => b.type === 'tool_use').map((b: Row) => ({ tool_use_id: b.id, tool: b.name, input: b.input ?? {} }))
+    return { role: 'assistant', text: group.map(i => assistantText(edited[i])).join(''), toolUses }
   }
+  const content = first.message.content
+  const blocks: Row[] = typeof content === 'string' ? [{ type: 'text', text: content }] : content
+  const toolResults = blocks.filter(b => b.type === 'tool_result').map(b => ({ tool_use_id: b.tool_use_id, text: blockText(b.content), isError: b.is_error === true }))
+  return { role: 'user', text: blocks.filter(b => b.type === 'text').map(b => b.text).join(''), toolUses: [], ...(toolResults.length > 0 ? { toolResults } : {}) }
+}
+
+/** What a range removes of the attachments in it: this plugin's id tags, the messages the user sent while a turn ran and the token-count
+    reminders, stale once the next arrives. Other attachments (an environment change on a `cd`, a file's diagnostics after an edit, the
+    instructions and tool listings Claude Code supplies) are state the model still needs. */
+const isRemovable = (row: Row) => tagOf(row) !== null || isQueuedCommand(row) || row.attachment?.type === 'total_tokens_reminder'
+
+/** The compaction of `rows` that replaces each plan's range with its summary (a block numbered from `nextBlockId` in range order) and
+    builds anew each message whose rows, or rows it owns, `edited` (the rows with the strategies applied, same length) changed or a
+    range removes. Claude Code drops every attachment of a message it does not keep, so what they said is carried: a message the user
+    sent while a turn ran becomes a message of its own, an id tag ends the text of the message before it, any other attachment the
+    model read goes into that text before the id. */
+export function planCompaction(rows: readonly Row[], edited: readonly Row[], plans: readonly Plan[], nextBlockId: number): Compaction {
+  const owner = owners(rows)
+  const inRange = (i: number) => plans.some(p => i >= p.s && i <= p.e)
+  const fates = new Map<number, SessionMessage[]>()
+  const following = new Map<number, SessionMessage>()
+  ;[...plans]
+    .sort((a, b) => a.s - b.s)
+    .forEach((plan, k) => {
+      const messages = rows.flatMap((row, i) => (i >= plan.s && i <= plan.e && isMessage(row) ? [i] : []))
+      const summary: SessionMessage = { role: 'user', text: wrapCompressedSummary(nextBlockId + k, plan.finalSummary), toolUses: [] }
+      if (messages.length > 0) {
+        fates.set(messages[0], [summary])
+        for (const i of messages.slice(1)) fates.set(i, [])
+        return
+      }
+      // a range of attachments alone (a task notification the turn took in): its summary stands where it starts
+      if (owner[plan.s] < 0) throw new Error(`range ${plan.entry.startId}..${plan.entry.endId} (rows ${plan.s}..${plan.e}) holds no message and follows none`)
+      following.set(plan.s, summary)
+    })
+  const changed = new Set(rows.flatMap((row, i) => ((edited[i] !== row || inRange(i)) && owner[i] >= 0 && !fates.has(owner[i]) ? [owner[i]] : [])))
+  for (const m of [...changed].sort((a, b) => a - b)) {
+    if (fates.has(m)) continue
+    const group = rows[m].type === 'assistant' ? rows.flatMap((row, i) => (row.type === 'assistant' && row.message?.id === rows[m].message.id ? [i] : [])) : [m]
+    group.forEach((i, k) => fates.set(i, k === 0 ? [built(edited, group)] : []))
+  }
+
+  // the attachments of replaced messages, in file order, each carried into the last message built before it
+  type Tail = { message: SessionMessage; notes: string[]; ids: string[] }
+  let tail = null as Tail | null
+  const tails: Tail[] = []
+  const append = (m: number, message: SessionMessage) => {
+    fates.get(m)!.push(message)
+    tails.push((tail = { message, notes: [], ids: [] }))
+  }
+  rows.forEach((row, i) => {
+    const m = owner[i]
+    if (i === m) {
+      const last = fates.get(m)?.at(-1)
+      if (!fates.has(m)) tail = null
+      else if (last) tails.push((tail = { message: last, notes: [], ids: [] }))
+      return
+    }
+    if (following.has(i)) append(m, following.get(i)!)
+    if (m < 0 || !fates.has(m) || (inRange(i) && isRemovable(row))) return
+    if (isQueuedCommand(row)) return append(m, { role: 'user', text: blockText(row.attachment.prompt), toolUses: [] })
+    const tag = tagOf(row)
+    const note = tag === null ? (edited[i].rendered ?? []).map((r: Row) => String(r.content ?? '')).join('') : ''
+    if (tag === null && note === '') return
+    if (tail === null) throw new Error(`row ${i} (${row.attachment?.type}) follows message row ${m}, which the compaction replaces, and no message carries it: ${(tag ?? note).slice(0, 200)}`)
+    // after an answer (no tool use to pair with a result) a message of its own carries it
+    if (tail.message.role === 'assistant') {
+      if (tail.message.toolUses.length > 0) throw new Error(`row ${i} (${row.attachment?.type}) sits between tool calls and their results: ${(tag ?? note).slice(0, 200)}`)
+      append(m, { role: 'user', text: '', toolUses: [] })
+    }
+    if (tag !== null) tail!.ids.push(tagLine(tag).trim())
+    else tail!.notes.push(note)
+  })
+  for (const { message, notes, ids } of tails) message.text = [message.text, ...notes, ...ids].filter(Boolean).join('\n')
+
+  const after = rows.flatMap((row, i): Row[] => {
+    const m = owner[i]
+    if (!fates.has(m)) return [row]
+    if (i !== m) return []
+    return fates.get(m)!.map(message => ({ type: message.role, message: { role: message.role, content: [{ type: 'text', text: message.text }, ...message.toolUses.map(u => ({ type: 'tool_use', ...u })), ...(message.toolResults ?? []).map(r => ({ type: 'tool_result', ...r }))] } }))
+  })
+
+  return { fates, rows: after, firstChanged: Math.min(...fates.keys()) }
+}
+
+/** The list a session.compact hook hands back for `messages` (one per transcript message row, each with the row's uuid as its handle):
+    each message as `fates` has it. Throws when a message is not in `rows`, when the list does not start at their first message (the
+    engine hands over at most 4096: the rest would be lost) or when a planned message is missing. */
+export function compactionMessages(messages: readonly SessionMessage[], rows: readonly Row[], { fates }: Compaction): SessionMessage[] {
+  const at = new Map(rows.map((row, i) => [row.uuid, i]))
+  const first = rows.find(isMessage)?.uuid
+  if (messages[0]?.handle !== first) throw new Error(`the compaction's messages start at ${messages[0]?.handle}, not at the transcript's first message ${first}: the messages before would be lost`)
+  const pending = new Set(fates.keys())
+  const out = messages.flatMap(message => {
+    const i = at.get(message.handle)
+    if (i === undefined) throw new Error(`the compaction's message ${message.handle} is not in the transcript`)
+    if (!fates.has(i)) return [message]
+    pending.delete(i)
+    return fates.get(i)!
+  })
+  if (pending.size > 0) throw new Error(`the compaction's messages lack transcript rows ${[...pending].join(', ')}, which it was to replace`)
   return out
 }
 
-function compressRows(rows: readonly Row[], idx: Index, plans: readonly Plan[], ctx: ApplyContext): Row[] {
-  const ordered = [...plans].sort((a, b) => a.s - b.s)
-  const redirect = new Map<string, string | null>()
-  const summaryAt = new Map<number, Row>()
-  const firstOf = new Map<Plan, number>()
-  const removed = new Set<number>()
+/** Where `value` stands in `line`, which must hold it once. */
+function onlyAt(line: string, value: string): number {
+  const at = line.indexOf(value)
+  if (at < 0 || line.indexOf(value, at + 1) >= 0) throw new Error(`expected ${value} once in a transcript row: ${line.slice(0, 200)}`)
+  return at
+}
 
-  ordered.forEach((plan, k) => {
-    const first = rows.slice(plan.s, plan.e + 1).findIndex(isRemovable) + plan.s
-    const template = rows[first]
-    const summary: Row = { parentUuid: template.parentUuid, type: 'user', uuid: ctx.newUuid(), sessionId: ctx.sessionId }
-    for (const field of SUMMARY_ROW_FIELDS) if (field in template) summary[field] = template[field]
-    summary.message = { role: 'user', content: wrapCompressedSummary(idx.maxBlockId + 1 + k, plan.finalSummary) }
-    summaryAt.set(first, summary)
-    firstOf.set(plan, first)
-    for (let i = plan.s; i <= plan.e; i++)
-      if (isRemovable(rows[i])) {
-        removed.add(i)
-        redirect.set(rows[i].uuid, summary.uuid)
-      }
-  })
-  const carry = cronCarry(rows, idx, removed)
-  const superseded = [...staleCopies(rows), ...(carry ? rows.flatMap((r, i) => (isCronCarry(r) ? [i] : [])) : [])]
-  for (const i of superseded) {
-    removed.add(i)
-    redirect.set(rows[i].uuid, rows[i].parentUuid ?? null)
-  }
+/** A message id as long as `old`, so the row keeps its length. */
+export function freshMessageId(old: string, random: () => string): string {
+  const prefix = 'msg_dcp'
+  if (old.length <= prefix.length) throw new Error(`message id ${old} is too short to replace in place`)
+  let id = prefix
+  while (id.length < old.length) id += random()
+  return id.slice(0, old.length)
+}
 
-  // A range keeps the rows it cannot remove (an environment attachment on a `cd`) on one line after its summary, and every row pointing at a
-  // removed or kept one continues from the last of them: left on a branch of its own, a kept row is a leaf Claude Code may resume instead of
-  // the turn that followed the range (2026-11-22: a fork resumed without the answer after the range).
-  const relink = new Map<number, string>()
-  ordered.forEach(plan => {
-    const first = firstOf.get(plan)!
-    const kept: number[] = []
-    let tail = summaryAt.get(first)!.uuid
-    for (let i = first; i <= plan.e; i++)
-      if (!removed.has(i) && typeof rows[i].uuid === 'string') {
-        relink.set(i, tail)
-        tail = rows[i].uuid
-        kept.push(i)
-      }
-    for (let i = plan.s; i <= plan.e; i++) if (removed.has(i) && redirect.get(rows[i].uuid) === summaryAt.get(first)!.uuid) redirect.set(rows[i].uuid, tail)
-    for (const i of kept.slice(0, -1)) redirect.set(rows[i].uuid, tail)
+/** `text` written over line `line` from its character `at`, as long as what it replaces. */
+export type Patch = { line: number; at: number; text: string }
+
+/** What sets right Claude Code's compaction's mistakes in the rows it keeps (`lines`, the transcript lines after its boundary), which a
+    `--resume` would load wrong: a kept tool result still points at its call's row before the boundary (the compressed range comes back),
+    and a kept assistant row keeps its message id (Claude Code merges every row sharing one, its copies before the boundary included).
+    `before` holds the uuids and the message ids of the rows before the boundary. Each patch overwrites an id with one as long, so it is
+    written in place over a file Claude Code may append to meanwhile. */
+export function repairPatches(lines: readonly string[], before: { uuids: ReadonlySet<string>; ids: ReadonlySet<string> }, random: () => string): Patch[] {
+  const rows: Row[] = lines.map(line => JSON.parse(line))
+  const callRow = new Map<string, string>(rows.flatMap(row => (row.type === 'assistant' && Array.isArray(row.message?.content) ? row.message.content.filter((b: Row) => b.type === 'tool_use').map((b: Row): [string, string] => [b.id, row.uuid]) : [])))
+  const fresh = new Map<string, string>()
+  return rows.flatMap((row, line) => {
+    const patches: Patch[] = []
+    if (typeof row.parentUuid === 'string' && before.uuids.has(row.parentUuid)) {
+      const results = Array.isArray(row.message?.content) ? row.message.content.filter((b: Row) => b.type === 'tool_result') : []
+      const parent = results.length === 1 ? callRow.get(results[0].tool_use_id) : undefined
+      if (parent === undefined || parent.length !== row.parentUuid.length) throw new Error(`row ${row.uuid} after the compaction points at ${row.parentUuid} before it, and is no tool result whose call it kept`)
+      const field = `"parentUuid":"${row.parentUuid}"`
+      patches.push({ line, at: onlyAt(lines[line], field) + field.length - parent.length - 1, text: parent })
+    }
+    const id = row.type === 'assistant' ? row.message?.id : undefined
+    if (typeof id === 'string' && before.ids.has(id)) {
+      if (!fresh.has(id)) fresh.set(id, freshMessageId(id, random))
+      const field = `"id":"${id}"`
+      patches.push({ line, at: onlyAt(lines[line], field) + field.length - id.length - 1, text: fresh.get(id)! })
+    }
+    return patches
   })
-  const resolve = (uuid: string | null): string | null => {
-    let current = uuid
-    while (current !== null && redirect.has(current)) current = redirect.get(current)!
-    return current
-  }
-  const out: Row[] = []
-  rows.forEach((row, i) => {
-    const summary = summaryAt.get(i)
-    if (summary) out.push({ ...summary, parentUuid: resolve(summary.parentUuid) })
-    if (removed.has(i)) return
-    const copy: Row = { ...row, parentUuid: relink.get(i) ?? resolve(row.parentUuid ?? null) }
-    if (typeof copy.leafUuid === 'string') copy.leafUuid = resolve(copy.leafUuid) // a resume checkpoint; null withdraws one, so it stays
-    for (const key of ['sessionId', 'session_id']) if (key in copy) copy[key] = ctx.sessionId
-    out.push(copy)
-  })
-  if (!carry) return out
-  // right after the last summary: Claude Code may resume a fork short of its last rows, but the summaries are always on the chain it loads
-  const lastSummary = summaryAt.get(Math.max(...summaryAt.keys()))!.uuid
-  const at = out.findIndex(r => r.uuid === lastSummary)
-  const summary = out[at]
-  const note: Row = { parentUuid: summary.uuid, ...Object.fromEntries(SUMMARY_ROW_FIELDS.filter(f => f in summary).map(f => [f, summary[f]])), type: 'attachment', uuid: ctx.newUuid(), sessionId: ctx.sessionId, attachment: carry }
-  return [...out.slice(0, at + 1), note, ...out.slice(at + 1).map(r => (r.parentUuid === summary.uuid ? { ...r, parentUuid: note.uuid } : r))]
 }

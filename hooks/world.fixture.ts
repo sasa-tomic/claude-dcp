@@ -1,16 +1,37 @@
 import { expect, mock, test as runTest } from 'claude-code/testing'
 import type { TestRest } from 'claude-code/testing'
-import type { AgentStatus, On } from 'claude-code'
-import { register as dispatch } from '../dispatcher/hooks/register'
+import type { On, SessionMessage } from 'claude-code'
+
+import { isMessage } from './apply'
+import { assistantText } from './model'
+import type { Row } from './rows'
+import { Transcript } from './rows.fixture'
+import { parseTranscript, serializeTranscript, sinceBoundary } from './transcript'
+
+/** Claude Code's compaction, as a plugin above dcp: it hands dcp the conversation's messages, which the world serves at COMPACT_IN, and
+    gives what dcp answers to the world at COMPACT_OUT, which writes it after a boundary as Claude Code would. The kit runs a test
+    plugin's hooks without the scope they were written in, so the two meet through `$.fs`. */
+const engine = {
+  name: 'compaction',
+  tier: 'prepend' as const,
+  register(on: On) {
+    on('session.compact', async ($, e, next) => {
+      // a hook above dcp's that vetoes the compaction: the world serves its skip instead of the messages
+      const input = JSON.parse(await $.fs.read('/world/compact-in.json'))
+      if (!Array.isArray(input)) return input
+      const result = await next({ ...e, messages: input })
+      await $.fs.write('/world/compact-out.json', JSON.stringify(result))
+      return result
+    })
+  },
+}
+const COMPACT_IN = '/world/compact-in.json'
+const COMPACT_OUT = '/world/compact-out.json'
 
 export function test(name: string, ...rest: TestRest) {
   const [options, body] = rest.length === 1 ? [{}, rest[0]] : rest
-  runTest(name, { ...options, plugins: [{ name: 'dcp-dispatcher', register: dispatch }, ...(options.plugins ?? [])] }, body)
+  runTest(name, { ...options, plugins: [engine, ...(options.plugins ?? [])] }, body)
 }
-
-import { indexRows } from './model'
-import { Transcript } from './rows.fixture'
-import { parseTranscript, serializeTranscript } from './transcript'
 
 export const HOME = '/home/u'
 export const CWD = '/somewhere/else/entirely' // the session's cwd moves with every `cd`; the transcript does not
@@ -19,10 +40,7 @@ export const PROJECTS = `${HOME}/.claude/projects`
 export const SRC = `${PROJECTS}/-work-proj/${ID}.jsonl`
 export const TOOL = 'mcp__dcp__compress'
 export const PROJECT = `${PROJECTS}/-work-proj`
-export const ARCHIVE = `${PROJECT}/archive`
 export const OLD = '00000000-0000-4000-8000-000000000001'
-export const OLDER = '00000000-0000-4000-8000-000000000002'
-export const DAY = 86_400_000
 export const LOG = `${HOME}/.claude/dcp.log`
 export const STATUS = `${HOME}/.claude/dcp-status-${ID}`
 /** What the hint line under the prompt ends with, as the terminal would draw it now. */
@@ -31,29 +49,64 @@ export async function hintTail($: any, seen: { rendered: any[] }): Promise<strin
   return seen.rendered.at(-1).tail
 }
 export const sessionFile = (id: string, kind: 'queue' | 'stats') => `${HOME}/.claude/dcp/${id}.${kind}.json`
-export const JOBS = `${HOME}/.claude/jobs`
 
-export type World = { tokens?: number; appended?: unknown[]; rows: () => unknown[]; exists?: boolean; texts?: Record<string, string>; session?: { id: string; switchOnResume?: boolean }; readExit?: number; writeExit?: number; draft?: string; fillRefusal?: 'dialog'; archived?: Record<string, { ageDays: number; size?: number; title?: string }>; failing?: string; duringResume?: () => unknown; duringId?: () => unknown; env?: Record<string, string>; jobs?: Record<string, unknown>; agents?: { id: string; status: AgentStatus }[]; saved?: boolean; folder?: string; memory?: boolean; hookEnv?: Record<string, string> }
+/** `rows`: the transcript as the session writes it before any compaction; `appended`: what it writes after the first one. */
+export type World = { tokens?: number; appended?: unknown[]; rows: () => unknown[]; exists?: boolean; texts?: Record<string, string>; session?: { id: string }; readExit?: number; writeExit?: number; failing?: string; env?: Record<string, string>; saved?: boolean; folder?: string; memory?: boolean; hookEnv?: Record<string, string>; skipCompaction?: string }
+
+/** The message the engine hands a session.compact hook for a transcript row. */
+const asMessage = (row: Row): SessionMessage => ({ role: row.type, text: row.type === 'assistant' ? assistantText(row) : typeof row.message.content === 'string' ? row.message.content : '', toolUses: [], handle: row.uuid })
+
+/** The rows Claude Code writes for a compaction's `out` over `rows`: the boundary, then each message, a kept one copied with the rows
+    it owns (new uuids as long as the old, the mistakes kept), a built one as one new row. `epoch` makes this compaction's uuids its own. */
+function compacted(rows: readonly Row[], out: readonly SessionMessage[], epoch: number): Row[] {
+  const fresh = (uuid: string) => `${String.fromCharCode(106 + epoch)}${uuid.slice(1)}`
+  const boundary: Row = { parentUuid: null, logicalParentUuid: rows.at(-1)?.uuid ?? null, type: 'system', subtype: 'compact_boundary', content: 'Conversation compacted', uuid: fresh('b000'), sessionId: 's1' }
+  const written: Row[] = [boundary]
+  let built = 0
+  for (const message of out) {
+    const at = rows.findIndex(r => r.uuid === message.handle)
+    if (at < 0) {
+      const content = message.role === 'assistant'
+        ? [{ type: 'text', text: message.text }, ...message.toolUses.map(u => ({ type: 'tool_use', id: u.tool_use_id, name: u.tool, input: u.input }))]
+        : [...(message.toolResults ?? []).map(r => ({ type: 'tool_result', tool_use_id: r.tool_use_id, content: r.text, ...(r.isError ? { is_error: true } : {}) })), { type: 'text', text: message.text }]
+      written.push({ parentUuid: written.at(-1)!.uuid, type: message.role, uuid: `n${epoch}${String(++built).padStart(2, '0')}`, sessionId: 's1', message: { ...(message.role === 'assistant' ? { id: `msg_01B${epoch}${String(built).padStart(20, '0')}` } : {}), role: message.role, content } })
+      continue
+    }
+    let end = at + 1
+    while (end < rows.length && !isMessage(rows[end])) end++
+    for (const row of rows.slice(at, end)) {
+      const result = row.type === 'user' && Array.isArray(row.message.content) && row.message.content.some((b: Row) => b.type === 'tool_result')
+      written.push({ ...row, uuid: fresh(row.uuid), parentUuid: result ? row.parentUuid : written.at(-1)!.uuid })
+    }
+  }
+  return written
+}
 
 export function world(on: On, w: World) {
   const clock = mock.clock(on)
   mock.env(on, { HOME, ...w.env })
-  const seen = { writes: {} as Record<string, string>, toasts: [] as string[], resumes: [] as string[], aborts: [] as string[], steps: [] as number[], tools: [] as any[], rendered: [] as any[], fills: [] as string[], prompts: [] as string[], origins: [] as any[], shell: [] as string[][], scripts: [] as string[], commands: [] as string[], reads: [] as string[] }
-  // the project folder as a path -> file model, mutated by mkdir, mv and rm; the session's own transcript starts in it
-  const files = new Map<string, { size: number; ageDays: number; title?: string }>([[SRC, { size: 1, ageDays: 0 }]])
-  if (w.saved) files.set(`${PROJECT}/dcp-outputs/toolu_x.txt`, { size: 1, ageDays: 0 })
-  for (const [id, meta] of Object.entries(w.archived ?? {})) files.set(`${ARCHIVE}/${id}.jsonl`, { size: meta.size ?? 1, ageDays: meta.ageDays, title: meta.title })
-  // background jobs, each a folder with its state.json, beside a file that is no job
-  const texts = new Map(Object.entries(w.jobs ?? {}).map(([job, state]) => [`${JOBS}/${job}/state.json`, typeof state === 'string' ? state : JSON.stringify(state)]))
-  if (w.jobs) texts.set(`${JOBS}/pins.json`, '{}')
-  for (const [path, text] of Object.entries(w.texts ?? {})) texts.set(path, text)
+  const seen = { writes: {} as Record<string, string>, toasts: [] as string[], aborts: [] as string[], steps: [] as number[], tools: [] as any[], rendered: [] as any[], prompts: [] as string[], origins: [] as any[], shell: [] as string[][], scripts: [] as string[], commands: [] as string[], reads: [] as string[], compactions: [] as SessionMessage[][], patches: [] as { offset: number; text: string }[] }
+  const files = new Map<string, { size: number }>([[SRC, { size: 1 }]])
+  if (w.saved) files.set(`${PROJECT}/dcp-outputs/toolu_x.txt`, { size: 1 })
+  const texts = new Map(Object.entries(w.texts ?? {}))
+  // what Claude Code wrote at its compactions, patched in place by dcp, then what the session wrote after them
+  let written = ''
+  const transcript = () => serializeTranscript(w.rows() as Row[]) + written
+  // Claude Code's compaction: the messages it hands over, and what it writes for the answer, with both its mistakes
+  const handOver = () => {
+    if (w.skipCompaction !== undefined) return JSON.stringify({ skip: w.skipCompaction })
+    return JSON.stringify(sinceBoundary(parseTranscript(transcript(), SRC)).filter(isMessage).map(asMessage))
+  }
+  const write = (text: string) => {
+    const result = JSON.parse(text)
+    if (result.skip !== undefined) return
+    seen.compactions.push(result.messages)
+    written += serializeTranscript(compacted(sinceBoundary(parseTranscript(transcript(), SRC)), result.messages, seen.compactions.length))
+    if (seen.compactions.length === 1 && w.appended) written += serializeTranscript(w.appended as Row[])
+  }
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.compact', (_$, e) => ({ messages: e.messages })) // core's summary, for a compaction no plugin answered
   on('classic.Stop', () => ({}))
-  on('prompt.read', () => ({ value: { text: w.draft ?? '', cursor: 0 } }))
-  on('prompt.fill', (_$, e) => {
-    seen.fills.push(e.text)
-    return w.fillRefusal ? { isFilled: false, refusal: w.fillRefusal, text: '', cursor: 0 } : { isFilled: true, text: e.text, cursor: e.text.length }
-  })
   on('ui.render', (_$, e) => {
     seen.rendered.push(e.props)
     return { type: 'engine', ref: 1 } as any
@@ -78,16 +131,10 @@ export function world(on: On, w: World) {
   })
   on('tool.call', (_$, e) => ({ result: `out of ${e.tool}`, text: `out of ${e.tool}` }) as any)
   const session = w.session ?? { id: ID }
-  on('agent.list', () => ({ value: (w.agents ?? []) as any }))
-  on('session.id', async () => { await w.duringId?.(); return { value: session.id } })
+  on('session.id', () => ({ value: session.id }))
   on('session.cwd', () => ({ value: CWD }))
   on('session.usage', () => ({ value: { startedAt: 0, context: { tokens: w.tokens, window: 200000 }, rateLimits: [] } }))
   on('fs.list', async (_$, e) => {
-    if (e.path === ARCHIVE) {
-      const now = await clock.now()
-      return { value: [...files].filter(([p]) => p.startsWith(`${ARCHIVE}/`)).map(([p, f]) => ({ name: p.slice(ARCHIVE.length + 1), kind: 'file' as const, size: f.size, mtimeMs: now - f.ageDays * DAY, isLink: false })) }
-    }
-    if (e.path === JOBS) return { value: [...texts.keys()].map(p => p.slice(JOBS.length + 1).split('/')).map(([name, inner]) => ({ name: name!, kind: inner ? ('dir' as const) : ('file' as const), size: 0, mtimeMs: 0, isLink: false })) }
     // any other folder: the files in it that fs.exists finds
     if (e.path !== PROJECTS) return { value: [...new Set([...files.keys(), ...texts.keys(), ...Object.keys(seen.writes), live()])].filter(p => p.slice(0, p.lastIndexOf('/')) === e.path && isFile(p)).map(p => ({ name: p.slice(e.path.length + 1), kind: 'file' as const, size: 0, mtimeMs: 0, isLink: false })) }
     const entry = (name: string, kind: 'dir' | 'file') => ({ name, kind, size: 0, mtimeMs: 0, isLink: false })
@@ -98,13 +145,31 @@ export function world(on: On, w: World) {
   // Claude Code moves the transcript to the project folder of a worktree the session enters, and back when it leaves
   const live = () => `${PROJECTS}/${w.folder ?? '-work-proj'}/${session.id}.jsonl`
   const isFile = (path: string) => w.exists !== false && (path === live() || (path !== SRC && exists(path)))
+  // the transcript's text is ASCII here, so its characters are its bytes
+  const ascii = (text: string) => {
+    expect(text).toMatch(/^[\x00-\x7f]*$/)
+    return text
+  }
   on('fs.exists', (_$, e) => ({ value: isFile(e.path) }))
+  on('fs.stat', (_$, e) => {
+    expect(e.path).toBe(live())
+    return { value: { kind: 'file' as const, size: ascii(transcript()).length, mtimeMs: 0, isLink: false } }
+  })
   on('fs.read', (_$, e) => {
+    if (e.path === COMPACT_IN) return { value: handOver() }
+    if (e.path === live()) {
+      expect(e.as).toBe('text')
+      return { value: ascii(transcript()).slice(e.offset ?? 0, e.length === undefined ? undefined : (e.offset ?? 0) + e.length) }
+    }
     const text = seen.writes[e.path] ?? texts.get(e.path)
     if (text === undefined) throw new Error(`ENOENT: ${e.path}`)
     return { value: text }
   })
   on('fs.write', (_$, e) => {
+    if (e.path === COMPACT_OUT) {
+      write(e.text)
+      return { value: undefined }
+    }
     seen.writes[e.path] = e.text
     return { value: undefined }
   })
@@ -114,9 +179,8 @@ export function world(on: On, w: World) {
     seen.reads.push(path)
     expect(argv).toEqual(['grep', '-v', '-e', '^{"type":"api-request', path])
     expect(e.cwd).toMatch(/\.claude$/) // the session's cwd may be gone
-    // the session's own transcript, or a fork of it as written, then what the session wrote into it after the switch
-    if (path !== live() && !(path in seen.writes)) return { value: { code: 2, signal: null } }
-    const text = path === live() && session.id === ID ? serializeTranscript(w.rows() as any) : seen.writes[path] + serializeTranscript((w.appended ?? []) as any)
+    if (path !== live()) return { value: { code: 2, signal: null } }
+    const text = transcript()
     const middle = Math.floor(text.length / 2) // a piece ends wherever the child's write did, mid-line included
     for (const piece of [text.slice(0, middle), text.slice(middle)]) if (piece !== '') yield { stream: 'stdout' as const, text: piece }
     yield { stream: 'stderr' as const, text: 'boom' }
@@ -127,23 +191,19 @@ export function world(on: On, w: World) {
     expect(e.init?.cwd).toMatch(/\.claude$/) // the session's cwd may be gone
     const result = (exitCode: number, stdout = '', stderr = '') => ({ value: { exitCode, stdout, stderr, isStdoutTruncated: false, isStderrTruncated: false } })
     if (cmd === 'dd') {
-      seen.writes[args[0]!.replace('of=', '')] = e.init!.stdin!
-      return result(w.writeExit ?? 0, '', 'full')
+      expect(args).toEqual([`of=${live()}`, expect.stringMatching(/^bs=\d+$/), 'seek=1', 'conv=notrunc', 'status=none'])
+      const offset = Number(args[1]!.slice(3))
+      const text = ascii(e.init!.stdin!)
+      seen.patches.push({ offset, text })
+      if (w.writeExit) return result(w.writeExit, '', 'full')
+      const before = serializeTranscript(w.rows() as Row[]).length
+      expect(offset).toBeGreaterThanOrEqual(before) // only what the compaction wrote is patched
+      expect(offset + text.length).toBeLessThanOrEqual(before + written.length)
+      written = written.slice(0, offset - before) + text + written.slice(offset - before + text.length)
+      return result(0)
     }
     seen.shell.push([cmd!, ...args])
     if (cmd === w.failing) return result(1, '', 'denied')
-    if (cmd === 'grep') {
-      const title = files.get(args.at(-1)!)?.title
-      return title === undefined ? result(1) : result(0, `"aiTitle":"first"\n"aiTitle":"${title}"\n`)
-    }
-    if (cmd === 'mv') {
-      const [from, to] = args as [string, string]
-      const file = files.get(from)
-      if (file) {
-        files.delete(from)
-        files.set(`${to}${from.slice(from.lastIndexOf('/') + 1)}`, file)
-      }
-    }
     if (cmd === 'rm') for (const path of args.slice(2)) files.delete(path) || texts.delete(path)
     return result(0)
   })
@@ -160,16 +220,7 @@ export function world(on: On, w: World) {
     return { value: undefined }
   })
   on('process.hookEnv', () => ({ value: w.hookEnv ?? { CLAUDE_PID: '1' } }))
-  on('command.run', async (_$, e) => {
-    seen.resumes.push(`${e.command} ${e.args}`)
-    if (session.switchOnResume) {
-      session.id = e.args
-      w.draft = ''
-    }
-    await w.duringResume?.()
-    return {}
-  })
-  return { clock, seen, files, texts }
+  return { clock, seen, files, texts, transcript: () => parseTranscript(transcript(), SRC) }
 }
 
 /** A Windows child as the Unix one doing the same, its script kept in `seen.scripts`; a Unix child as it is. Each must be of its world's platform. */
@@ -183,12 +234,10 @@ function unixOf(argv: readonly string[], env: Record<string, string> | undefined
   const e = env!
   const verbs: [string, () => string[]][] = [
     ['CreateDirectory', () => ['mkdir', '-p', e.DCP_PATH!]],
-    ['Move(', () => ['mv', e.DCP_FROM!, `${e.DCP_TO}/`]],
     ['$env:DCP_PATHS', () => ['rm', '-rf', '--', ...e.DCP_PATHS!.split('\n')]],
     ['Get-ChildItem', () => ['find', e.DCP_PATH!, '-type', 'f', '-mmin', `+${e.DCP_MINUTES}`, '-delete']],
-    ['Select-String', () => ['grep', '-o', '-E', e.DCP_PATTERN!, e.DCP_PATH!]],
     ['ReadLines', () => ['grep', '-v', '-e', `^${e.DCP_SKIP}`, e.DCP_PATH!]],
-    ['OpenStandardInput', () => ['dd', `of=${e.DCP_PATH}`, 'status=none']],
+    ['OpenStandardInput', () => ['dd', `of=${e.DCP_PATH}`, `bs=${e.DCP_OFFSET}`, 'seek=1', 'conv=notrunc', 'status=none']],
   ]
   const verb = verbs.find(([word]) => script.includes(word))
   if (!verb) throw new Error(`no Unix twin for the PowerShell script: ${script}`)
@@ -203,7 +252,6 @@ export function conversation() {
   t.text('all done') // 7
   return t
 }
-export const clones = (seen: { writes: Record<string, string> }) => Object.keys(seen.writes).filter(p => p.endsWith('.jsonl'))
 export const complete = ($: any, answer = 'all done', usage?: unknown) => $.turn.complete({ answer, durationMs: 1, isAborted: false, turnId: 't', reason: 'answer', usage })
 export const start = ($: any, isInteractive = true) => $.session.start({ cwd: CWD, surface: isInteractive ? 'terminal' : null, isInteractive })
 export const submit = ($: any, text = 'hi', extra = {}) => $.prompt.submit({ text, ...extra })

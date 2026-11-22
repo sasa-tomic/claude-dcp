@@ -105,19 +105,37 @@ export function indexRows(rows: readonly Row[]): Index {
   }
   // the prompt a prompt.submit tag closes: a typed prompt row, or a queued command (a task notification) the turn took in
   let open = -1
+  // a message a compaction built anew has no attachments, so its id ends its text: read only when no tag row follows it
+  let built: { ref: string; unit: Unit } | null = null
+  const claimBuilt = () => {
+    if (built) claim(built.ref, built.unit)
+    built = null
+  }
   rows.forEach((row, i) => {
+    if (row.type === 'user' || row.type === 'assistant') claimBuilt()
     const text = promptText(row)
     if (text !== null) {
-      const blockRef = text.startsWith(COMPRESSED_BLOCK_HEADER) ? trailingRef(text) : null
-      if (blockRef) {
-        claim(blockRef, { start: i, end: i })
-        blocks.set(Number(blockRef.slice(1)), { row: i, summary: text })
-      } else open = i
+      const ref = trailingRef(text)
+      if (ref?.startsWith('b') && text.startsWith(COMPRESSED_BLOCK_HEADER)) {
+        claim(ref, { start: i, end: i })
+        blocks.set(Number(ref.slice(1)), { row: i, summary: text })
+        return
+      }
+      open = i
+      if (ref?.startsWith('m')) built = { ref, unit: { start: i, end: i } }
       return
+    }
+    const results = row.type === 'user' && Array.isArray(row.message?.content) ? row.message.content.filter((b: Row) => b.type === 'tool_result') : []
+    // a built tool result's text is its id alone
+    const resultRef = results.length === 1 ? loneRef(row.message.content.filter((b: Row) => b.type === 'text').map((b: Row) => b.text).join('')) : null
+    if (resultRef?.startsWith('m')) {
+      const call = callById.get(results[0].tool_use_id)!
+      built = { ref: resultRef, unit: { start: messageStart(rows, call.useRow), end: i, call } }
     }
     if (isQueuedCommand(row)) open = i
     const tag = tagOf(row)
     if (!tag?.startsWith('m')) return
+    built = null
     if (row.attachment.hookName === 'prompt.submit') {
       if (open < 0) throw new Error(`message id ${tag} at row ${i} has no prompt before it`)
       claim(tag, { start: open, end: i })
@@ -128,6 +146,7 @@ export function indexRows(rows: readonly Row[]): Index {
     if (!call) throw new Error(`message id ${tag} at row ${i} names no tool call`)
     claim(tag, { start: messageStart(rows, call.useRow), end: i, call })
   })
+  claimBuilt()
 
   // a user message a block keeps holds its id, so ids go on above it
   const keptRefs = [...blocks.values()].flatMap(b => [...b.summary.matchAll(KEPT_USER_HEAD)].map(m => m[1]))

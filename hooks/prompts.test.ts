@@ -21,9 +21,9 @@ describe('systemPrompt', () => {
     expect(text).toContain("Never compress a turn's final answer: end each range at a tool-output id.")
   })
 
-  test('says small compressions wait for the fork to pay, and says nothing about subagents', () => {
+  test('says small compressions wait until they pay for their cache rewrite, and says nothing about subagents', () => {
     const text = systemPrompt(TOOL, [], false)
-    expect(text).toContain('Small compressions stay queued until together they are worth the fork that applies them.')
+    expect(text).toContain('Small compressions stay queued until together they are worth the cache rewrite that applying them causes.')
     expect(text).not.toMatch(/subagent/i)
   })
 
@@ -82,14 +82,9 @@ describe('iterationNudge', () => {
 })
 
 describe('queuedResult', () => {
-  test('counts the messages, says when they leave, and lists the notes', () => {
-    expect(queuedResult(1, ['a skipped'], false)).toMatch(/^Queued 1 message for compression\. .*before your next step.*\na skipped$/s)
-    expect(queuedResult(2, [], false)).toMatch(/^Queued 2 messages /)
-  })
-
-  test('with subagents busy, says the compression waits for them and how to end them', () => {
-    expect(queuedResult(1, [], true).endsWith('\nA queued compression cannot execute until all subagents finish. Do not start new subagents; use SendMessage to ask the running ones to wrap up, or TaskStop those you no longer need. After that, use subagents as usual.')).toBe(true)
-    expect(queuedResult(1, [], false)).not.toMatch(/subagent/i)
+  test('says how many messages were queued, when they are removed, and what an earlier call already covered', () => {
+    expect(queuedResult(1, ['a skipped'])).toMatch(/^Queued 1 message for compression\. .*before your next step.*\na skipped$/s)
+    expect(queuedResult(2, [])).toMatch(/^Queued 2 messages /)
   })
 })
 

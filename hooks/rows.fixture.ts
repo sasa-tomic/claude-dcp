@@ -12,7 +12,7 @@ export class Transcript {
   private tokens = 0
 
   private push(row: Row): number {
-    const uuid = `u${++this.n}`
+    const uuid = `u${String(++this.n).padStart(3, '0')}` // one length, as real uuids have
     const own = row.message ? Math.round(JSON.stringify(row.message.content).length / 4) : 0
     if (row.type === 'assistant') row.message.usage = { input_tokens: this.tokens, output_tokens: own, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }
     this.tokens += own
@@ -43,14 +43,17 @@ export class Transcript {
     return this.push({ type: 'user', message: { role: 'user', content: `${BLOCK_HEADER}\n${body}${tagLine(`b${blockId}`)}` } })
   }
 
-  text(text: string, msg = `msg${this.n + 1}`): number {
+  /** A message id as long as the API's, for the row numbered `n`. */
+  static msgId = (n: number) => `msg_01${String(n).padStart(22, '0')}`
+
+  text(text: string, msg = Transcript.msgId(this.n + 1)): number {
     return this.push({ type: 'assistant', message: { id: msg, role: 'assistant', content: [{ type: 'text', text }] } })
   }
 
   /** One assistant tool call, its result row, and (with `ref`) the tag attachment the hook adds. */
   call(name: string, input: Record<string, unknown>, opts: { ref?: string; output?: string; isError?: boolean; id?: string; msg?: string; result?: Record<string, unknown> } = {}): number {
     const id = opts.id ?? `toolu_${this.n + 1}`
-    const msg = opts.msg ?? `msg${this.n + 1}`
+    const msg = opts.msg ?? Transcript.msgId(this.n + 1)
     this.push({ type: 'assistant', message: { id: msg, role: 'assistant', content: [{ type: 'tool_use', id, name, input }] } })
     const result = this.push({
       type: 'user',

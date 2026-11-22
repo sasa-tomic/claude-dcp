@@ -33,7 +33,7 @@ const unfoldedCompress = (call: ToolCall) =>
   call.name === COMPRESS_TOOL && !call.isError && call.resultRow !== undefined && Array.isArray(call.input.content) && call.input.content.some((c: any) => typeof c?.summary === 'string' && c.summary !== PRUNED_COMPRESS_SUMMARY)
 
 /** The tool call ids whose output (or, for failed calls, input) is pruned: duplicates and old errors; and the compress calls whose
-    summaries the fork puts in blocks, every queued range being applied by it. */
+    summaries the compaction puts in blocks, every queued range being applied by it. */
 export function markPruned(idx: Index, config: StrategyConfig): Set<string> {
   const pruned = new Set(idx.calls.filter(unfoldedCompress).map(c => c.id))
   const unprotected = idx.calls.filter(c => !isProtected(c.name, c.input, [], config.protectedFilePatterns))

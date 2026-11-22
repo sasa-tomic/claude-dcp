@@ -131,7 +131,7 @@ describe('kept verbatim', () => {
     const t = new Transcript()
     t.prompt('go', 'm0001', 'human')
     for (let i = 1; i <= 11; i++) t.call('Bash', { command: `c${i}` }, { ref: `m${String(i + 1).padStart(4, '0')}`, output: 'o' }), t.text(`note ${i}`)
-    t.text(' and more', `msg${t.rows.length}`) // a second row of the last message
+    t.text(' and more', Transcript.msgId(t.rows.length)) // a second row of the last message
     t.rows.push({ ...t.rows.at(-1)!, uuid: 'syn', type: 'assistant', message: { id: 'syn', model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text: 'No response requested.' }] } })
     t.call('Read', { file_path: '/a' }, { ref: 'm0013' })
     const items = kept(plan(t, [range('m0001', 'm0013')])[0].finalSummary).split('\n\n')

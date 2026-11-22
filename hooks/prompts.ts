@@ -4,12 +4,12 @@ import { ANSWERED_TURNS, COMPRESS_REPLY, KEPT_HEADER, KEPT_USER_LIMIT, RECENT_AI
 export function systemPrompt(tool: string, protectedTools: readonly string[], memory: boolean): string {
   const sections = [
     'Every request re-sends the whole conversation: stale content costs tokens and attention on every step. Manage the context continuously, not as cleanup later.',
-    `${tool} is your only context tool: it replaces ranges of the conversation with your summaries, or drops them. A call takes effect before your next step if that saves enough, otherwise when the turn ends: the session forks and a <dcp-system-reminder> continues you in the fork.`,
+    `${tool} is your only context tool: it replaces ranges of the conversation with your summaries, or drops them. A call takes effect before your next step if that saves enough, otherwise when the turn ends; a <dcp-system-reminder> continues you after it.`,
     '<dcp-message-id> tags and <dcp-system-reminder> blocks are injected metadata; never write them. Reminders list the uncompressed ranges with their sizes.',
     'COMPRESS a range once its raw text has served its purpose: settled research, verified work, exhausted exploration. Drop dead ends, failed attempts and superseded reads and output at once.',
     'DO NOT COMPRESS what the next steps need verbatim (files being edited, exact errors, text you will quote) or work in progress.',
     `Delete big tool outputs first. Compression always keeps verbatim: the user's messages (up to ${KEPT_USER_LIMIT}; past that, list marginal ones in drop), your last ${RECENT_AI_MESSAGES} text messages, and the answers of the last ${ANSWERED_TURNS} turns. Never compress a turn's final answer: end each range at a tool-output id.`,
-    'Compress what has closed at once, not at a limit: one call with several ranges, largest first. Small compressions stay queued until together they are worth the fork that applies them.',
+    'Compress what has closed at once, not at a limit: one call with several ranges, largest first. Small compressions stay queued until together they are worth the cache rewrite that applying them causes.',
   ]
   if (memory)
     sections.push(
@@ -61,18 +61,14 @@ export function iterationNudge(tool: string, guidance: string): string {
 }
 
 /** The compress tool's answer: what was queued, what an earlier call already covered, and when it takes effect. */
-export function queuedResult(messages: number, notes: readonly string[], agentsBusy: boolean): string {
-  return [
-    `Queued ${messages} message${messages === 1 ? '' : 's'} for compression. They are removed before your next step if that saves enough, otherwise when the turn ends. Do not include them in another call.`,
-    ...notes,
-    ...(agentsBusy ? ['A queued compression cannot execute until all subagents finish. Do not start new subagents; use SendMessage to ask the running ones to wrap up, or TaskStop those you no longer need. After that, use subagents as usual.'] : []),
-  ].join('\n')
+export function queuedResult(messages: number, notes: readonly string[]): string {
+  return [`Queued ${messages} message${messages === 1 ? '' : 's'} for compression. They are removed before your next step if that saves enough, otherwise when the turn ends. Do not include them in another call.`, ...notes].join('\n')
 }
 
 /** The prompt that continues a turn the plugin stopped to apply its compressions; the system prompt says what the reminder means. */
 export const continuePrompt = (removed: string) => reminder([`Compressions applied (${removed}). Continue the task.`], '')
 
-/** The reply after a compress call: one non-empty word, so the turn's answer ends in text the fork check finds and nothing is printed twice. */
+/** The reply after a compress call: one non-empty word, so the turn's answer ends in text the transcript check finds and nothing is printed twice. */
 export const AFTER_CALL = `Write no text before the call; after it, answer with the single word ${COMPRESS_REPLY}.`
 
 /** What /dcp-prune asks: the largest closed chunks, summarised densely, whatever the context size. */

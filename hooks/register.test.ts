@@ -1,41 +1,15 @@
-import { describe, expect, test as withoutDispatcher } from 'claude-code/testing'
+import { describe, expect } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { test, COMPRESS_CALL, CWD, HOME, ID, LOG, OLD, PROJECTS, SRC, STATUS, TOOL, clones, complete, compress, hintTail, conversation, sessionFile, start, step, submit, world } from './world.fixture'
+import { test, COMPRESS_CALL, CWD, HOME, ID, LOG, OLD, PROJECTS, SRC, STATUS, TOOL, complete, compress, hintTail, conversation, sessionFile, start, step, submit, world } from './world.fixture'
 import type { World } from './world.fixture'
 import { indexRows } from './model'
 import { AFTER_CALL, MERGE_HINT } from './prompts'
-import { emptyStats, recordFirstRequest, recordFork, type TurnUsage } from './stats'
+import { emptyStats, recordFirstRequest, recordCompaction, type TurnUsage } from './stats'
 import { Transcript } from './rows.fixture'
-import { parseTranscript, serializeTranscript } from './transcript'
+import { isBoundary, parseTranscript, serializeTranscript, sinceBoundary } from './transcript'
 
 describe('session.start', () => {
-  for (const isInteractive of [true, false]) withoutDispatcher(`refuses to activate without dcp-dispatcher (${isInteractive ? 'interactive' : 'DCP_HEADLESS=1'})`, async ($, on) => {
-    const { seen } = world(on, { rows: () => conversation().rows, env: { DCP_HEADLESS: '1' } })
-    await start($, isInteractive)
-    expect(seen.toasts).toHaveLength(1)
-    expect(seen.toasts[0]).toMatch(/^dcp: dcp-dispatcher startup check failed: .+; see README\.md#install$/)
-    expect(seen.writes[LOG]).toContain(`ERROR ${seen.toasts[0]}`)
-    expect(seen.tools).toEqual([])
-    expect(seen.commands).toEqual([])
-    expect((await submit($)).context).toBeUndefined()
-    await step($)
-    expect(seen.aborts).toEqual([])
-  })
-
-  withoutDispatcher('refuses activation when the dispatcher reports a pending failure', { plugins: [{ name: 'dcp-dispatcher', register(on) {
-    on('engine.create', async (_$, e, next) => {
-      const beneath = await next(e)
-      const dcpDispatch = { resume: async () => {}, failure: async () => 'dispatch unavailable' }
-      return { ...beneath, dcpDispatch }
-    })
-  } }] }, async ($, on) => {
-    const { seen } = world(on, { rows: () => conversation().rows })
-    await start($)
-    expect(seen.toasts[0]).toBe('dcp: dcp-dispatcher startup check failed: dispatch unavailable; see README.md#install')
-    expect(seen.tools).toEqual([])
-  })
-
   test('registers the compress tool with the DCP description, schema and its schema in the tool list', async ($, on) => {
     const { seen } = world(on, { rows: () => conversation().rows })
     await start($)
@@ -99,26 +73,19 @@ describe('session.start', () => {
 })
 
 describe('the session files', () => {
-  test('at session start deletes the files of sessions with no transcript, live or archived, and keeps the rest', async ($, on) => {
-    const kept = [sessionFile(ID, 'stats'), sessionFile(OLD, 'queue'), `${HOME}/.claude/dcp-status-${OLD}`]
+  test('at session start deletes the files of sessions with no transcript and keeps the rest', async ($, on) => {
+    const kept = [sessionFile(ID, 'stats'), sessionFile(ID, 'queue'), STATUS]
     const gone = [sessionFile('gone-id', 'stats'), sessionFile('gone-id', 'queue'), `${HOME}/.claude/dcp-status-gone-id`]
-    const { seen } = world(on, { rows: () => conversation().rows, archived: { [OLD]: { ageDays: 1 } }, texts: Object.fromEntries([...kept, ...gone, `${HOME}/.claude/settings.json`].map(p => [p, '[]'])) })
+    const { seen } = world(on, { rows: () => conversation().rows, texts: Object.fromEntries([...kept, ...gone, `${HOME}/.claude/settings.json`].map(p => [p, '[]'])) })
     await start($)
     expect(seen.shell).toEqual([['rm', '-rf', '--', ...gone.slice(2), ...gone.slice(0, 2)]])
     expect(seen.writes[LOG]).toContain('deleted 3 file(s) of sessions without a transcript')
   })
 
-  test('a fork that switched deletes the queue of the session it replaced and keeps the stats it had, for a restore', async ($, on) => {
-    const { clock, seen } = world(on, { tokens: 100, rows: () => conversation().rows, session: { id: ID, switchOnResume: true } })
+  test('at session start deletes the saved outputs older than outputDays', async ($, on) => {
+    const { seen } = world(on, { rows: () => conversation().rows, saved: true })
     await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'GOAL: did the thing' }])
-    expect(JSON.parse(seen.writes[sessionFile(ID, 'queue')]!)).toHaveLength(1)
-    await complete($)
-    await clock.advance(1000)
-    const to = seen.resumes[0]!.replace('resume ', '')
-    expect(JSON.parse(seen.writes[sessionFile(to, 'stats')]!).segments).toHaveLength(2)
-    expect(seen.shell).toContainEqual(['rm', '-rf', '--', STATUS, sessionFile(ID, 'queue')])
-    expect(seen.shell.flat()).not.toContain(sessionFile(ID, 'stats'))
+    expect(seen.shell).toEqual([['find', `${PROJECTS}/-work-proj/dcp-outputs`, '-type', 'f', '-mmin', '+14400', '-delete']])
   })
 
   test('a session file that does not parse is an error naming it', async ($, on) => {
@@ -314,8 +281,8 @@ describe('tool.call tagging and nudges', () => {
     expect(seen.reads.length).toBe(before)
   })
 
-  test('sends no nudge while the engine still counts the old session: the last fork has not seen its first request', async ($, on) => {
-    world(on, { tokens: 110000, rows: () => conversation().rows, texts: { [sessionFile(ID, 'stats')]: JSON.stringify(recordFork(emptyStats(), { before: 1, estimated: 1, copied: 1, gone: [] })) } })
+  test('sends no nudge while the engine still counts the old session: the last compaction has not seen its first request', async ($, on) => {
+    world(on, { tokens: 110000, rows: () => conversation().rows, texts: { [sessionFile(ID, 'stats')]: JSON.stringify(recordCompaction(emptyStats(), { before: 1, estimated: 1, copied: 1, gone: [] })) } })
     await start($)
     expect((await $.tool.call({ tool: 'Read', file_path: '/x' })).context).toHaveLength(1)
   })
@@ -442,187 +409,71 @@ describe('compress tool', () => {
 })
 
 const measured = (before: number, first: number) =>
-  recordFirstRequest(recordFork(emptyStats(), { before, estimated: 0, copied: 1, gone: [] }), { input_tokens: first, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })
+  recordFirstRequest(recordCompaction(emptyStats(), { before, estimated: 0, copied: 1, gone: [] }), { input_tokens: first, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })
 
 describe('mid-turn apply', () => {
   // the conversation as the transcript holds it once the compress call's result is written
+  const before = () => {
+    const t = new Transcript()
+    t.prompt('goal', 'm0001')
+    t.call('Read', { file_path: '/a' }, { ref: 'm0002', output: 'A'.repeat(400) })
+    t.call('Bash', { command: 'ls' }, { ref: 'm0003', output: 'B'.repeat(400) })
+    return t
+  }
   const withCall = () => {
-    const t = conversation()
+    const t = before()
     t.call(TOOL, { topic: 'T', content: [] }, { id: COMPRESS_CALL, output: 'Queued' })
     return t
   }
   const aborted = ($: any) => $.turn.complete({ answer: '', durationMs: 1, isAborted: true, turnId: 'turn-1', reason: 'aborted' })
 
-  test('the request after a compress call stops the turn; its end forks, switches and continues the work in the fork', async ($, on) => {
-    const session = { id: ID, switchOnResume: true }
-    const { clock, seen } = world(on, { tokens: 100, rows: () => withCall().rows, session })
+  test('the request after a compress call stops the turn; its end compacts and continues the work with a prompt', async ($, on) => {
+    const { seen } = world(on, { tokens: 100, rows: () => withCall().rows })
     await start($)
     await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'GOAL: did the thing' }])
     expect(await step($)).toMatchObject({ answer: '', toolUses: [], stopReason: null })
-    expect(seen.steps).toEqual([]) // no request was sent in the old session
+    expect(seen.steps).toEqual([]) // no request was sent
     expect(seen.aborts).toEqual(['turn-1'])
-    expect(clones(seen)).toEqual([]) // the transcript holds the turn's last results only once it ended
+    expect(seen.compactions).toEqual([]) // the transcript holds the turn's last results only once it ended
     await aborted($)
-    expect(clones(seen)).toEqual([]) // no snapshot exists before the idle-time command runs
-    await clock.advance(1000)
-    expect(clones(seen)).toHaveLength(1)
-    expect(seen.resumes).toEqual([`resume ${session.id}`])
+    expect(seen.compactions).toHaveLength(1)
     expect(seen.prompts).toEqual([expect.stringMatching(/^<dcp-system-reminder>\nCompressions applied \(~\d+ removed\)/)])
     expect(seen.origins).toEqual([expect.objectContaining({ asUser: true })])
     expect(await step($, 2)).toMatchObject({ answer: 'model answer' }) // stopped once: the next request goes out
   })
 
-  test('a turn stopped again in the fork forks once the fork holds the calls of that turn alone', async ($, on) => {
-    const session = { id: ID, switchOnResume: true }
-    const again = new Transcript() // what the fork's own turn writes into it
-    again.call('Read', { file_path: '/b' }, { id: 'toolu_b', ref: 'm0004', output: 'C'.repeat(4000) })
-    again.call(TOOL, { topic: 'T', content: [] }, { id: 'toolu_again', output: 'Queued' })
-    const { clock, seen } = world(on, { tokens: 100, rows: () => withCall().rows, session, appended: again.rows })
-    await start($)
-    await $.tool.call({ tool: 'Read', file_path: '/a', tool_use_id: 'toolu_3' }) // the call m0002 holds, which the fork compresses away
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'GOAL: did the thing' }])
-    await step($)
-    await aborted($)
-    await clock.advance(1000)
-    await $.turn.start({ text: '', turnId: 'turn-2' }) // the continue prompt's turn; dcp's own submit reaches none of its hooks
-    await $.tool.call({ tool: 'Read', file_path: '/b', tool_use_id: 'toolu_b' })
-    await $.tool.call({ tool: TOOL, topic: 'T', content: [{ startId: 'm0004', endId: 'm0004', summary: 'S' }], tool_use_id: 'toolu_again' })
-    await step($, 2)
-    const ending = aborted($)
-    for (let i = 0; i < 10; i++) await clock.advance(500)
-    await ending
-    expect(seen.toasts.filter(t => t.includes('lags'))).toEqual([])
-    expect(clones(seen)).toHaveLength(2)
-  })
-
-  test('forks at the turn end only once the transcript holds every call the turn ran, with its result', async ($, on) => {
-    let rows = conversation().rows // the compress call and its result are not written yet
+  test('compacts at the turn end only once the transcript holds every call the turn ran, with its result', async ($, on) => {
+    let rows = before().rows // the compress call and its result are not written yet
     const { clock, seen } = world(on, { tokens: 100, rows: () => rows })
     await start($)
     await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'S' }])
     await step($)
     const ending = aborted($)
     await clock.advance(500)
-    expect(clones(seen)).toEqual([])
+    expect(seen.compactions).toEqual([])
     rows = withCall().rows
     await clock.advance(500)
     await ending
-    expect(clones(seen)).toHaveLength(1)
+    expect(seen.compactions).toHaveLength(1)
   })
 
-  test('keeps the queue when the switch fails, so the next turn end forks again', async ($, on) => {
-    const { clock, seen } = world(on, { tokens: 100, rows: () => withCall().rows })
-    await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'S' }])
-    await step($)
-    await aborted($)
-    await clock.advance(1000)
-    expect(seen.toasts).toEqual([expect.stringContaining('did not happen')])
-    expect(seen.prompts).toEqual([])
-    await complete($)
-    await clock.advance(1000)
-    expect(clones(seen)).toHaveLength(2)
-  })
-
-  test('copies an intervening completed turn instead of resuming an earlier snapshot', async ($, on) => {
+  test('a refused compaction keeps the queue, says why and continues nothing; the next turn end compacts', async ($, on) => {
     const t = withCall()
-    const session = { id: ID, switchOnResume: true }
-    const { clock, seen } = world(on, { tokens: 100, rows: () => t.rows, session })
+    const w: World = { tokens: 100, rows: () => t.rows, skipCompaction: 'another plugin vetoed it' }
+    const { seen } = world(on, w)
     await start($)
     await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'S' }])
     await step($)
     await aborted($)
-    expect(clones(seen)).toEqual([])
-    await $.turn.start({ text: 'a scheduled task', turnId: 'turn-2' })
-    t.text('INTERVENING_WORK_MUST_SURVIVE')
-    await complete($, 'INTERVENING_WORK_MUST_SURVIVE')
-    // The later completed turn adds context; the pending request still forces its already-stopped switch.
-    await clock.advance(1000)
-    expect(clones(seen)).toHaveLength(1)
-    expect(seen.writes[clones(seen)[0]!]).toContain('INTERVENING_WORK_MUST_SURVIVE')
-    expect(seen.resumes).toEqual([`resume ${session.id}`])
-    expect(seen.prompts).toEqual([]) // the later turn finished naturally
-  })
-
-  test('keeps the fork when a turn starts in it while the resume call has not returned yet', async ($, on) => {
-    const session = { id: ID, switchOnResume: true }
-    const { clock, seen } = world(on, { tokens: 100, rows: () => withCall().rows, session, duringResume: () => $.turn.start({ text: 'a scheduled task', turnId: 'turn-2' }) })
-    await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'S' }])
-    await step($)
-    await aborted($)
-    await clock.advance(1000)
-    const fork = clones(seen)[0]!.split('/').pop()!.replace('.jsonl', '')
-    expect(seen.resumes).toEqual([`resume ${fork}`])
-    expect(session.id).toBe(fork)
-    expect(seen.shell.flat()).not.toContain(clones(seen)[0])
-    expect(seen.prompts).toHaveLength(1) // the continue prompt
-    expect(seen.writes[LOG]).toContain(`now in ${fork}`)
-  })
-
-  test('refuses the switch if another turn starts during the idle-time check', async ($, on) => {
-    const session = { id: ID, switchOnResume: true }
-    const w: World = { tokens: 100, rows: () => withCall().rows, session }
-    const { clock, seen } = world(on, w)
-    await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'S' }])
-    await step($)
-    await aborted($)
-    w.duringId = async () => {
-      w.duringId = undefined
-      await $.turn.start({ text: 'a task notification', turnId: 'turn-2' })
-    }
-    await clock.advance(1000)
-    expect(seen.resumes).toEqual([])
-    expect(clones(seen)).toEqual([])
-    expect(session.id).toBe(ID)
-    expect(seen.toasts).toContainEqual(expect.stringContaining('refused'))
+    expect(seen.toasts).toEqual(['dcp: the compaction was refused, so the queued compressions wait for the next turn end: another plugin vetoed it'])
     expect(seen.prompts).toEqual([])
-  })
-
-  test('lets a resume that is not the pending fork through untouched', async ($, on) => {
-    const session = { id: ID, switchOnResume: true }
-    const { seen } = world(on, { tokens: 100, rows: () => withCall().rows, session })
-    await start($)
-    await $.turn.start({ text: 'a turn', turnId: 'turn-2' })
-    await $.command.run({ command: 'resume', args: OLD, origin: { kind: 'composer' }, presentation: { isFullscreen: false, columns: 80 } })
-    expect(seen.resumes).toEqual([`resume ${OLD}`])
-  })
-
-  test('makes no second fork of a session while the switch to the first is pending', async ($, on) => {
-    const { clock, seen } = world(on, { tokens: 100, rows: () => withCall().rows })
-    await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'S' }])
-    await step($)
-    await aborted($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'S2' }])
-    expect(await step($, 2)).toMatchObject({ answer: 'model answer' }) // not stopped: there is no fork to stop for
+    w.skipCompaction = undefined
+    t.text('all done') // the next turn's answer
     await complete($)
-    expect(clones(seen)).toHaveLength(0)
-    await clock.advance(1000)
-    expect(clones(seen)).toHaveLength(1)
-    expect(seen.writes[clones(seen)[0]!]).toContain('S2')
-    await complete($)
-    await clock.advance(1000)
-    expect(clones(seen)).toHaveLength(2) // the switch failed in this world, so the queue forks again
+    expect(seen.compactions).toHaveLength(1)
   })
 
-  test('sends the request as usual while a subagent works, leaving the compression to the turn end', async ($, on) => {
-    const { seen } = world(on, { tokens: 100, rows: () => withCall().rows, agents: [{ id: 'a', status: 'running' }] })
-    await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'S' }])
-    expect(await step($)).toMatchObject({ answer: 'model answer' })
-    expect(seen.aborts).toEqual([])
-  })
-
-  test('the compress answer says a working subagent blocks it', async ($, on) => {
-    world(on, { tokens: 100, rows: () => withCall().rows, agents: [{ id: 'a', status: 'running' }] })
-    await start($)
-    const r = await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'S' }])
-    expect(r.result).toContain('cannot execute until all subagents finish')
-  })
-
-  test('sends the request as usual when the fork would not pay for its cache rewrite', async ($, on) => {
+  test('sends the request as usual when the compaction would not pay for its cache rewrite', async ($, on) => {
     const t = withCall()
     t.text('x'.repeat(20000))
     const { seen } = world(on, { tokens: 100, rows: () => t.rows })
@@ -630,10 +481,10 @@ describe('mid-turn apply', () => {
     await compress($, [{ startId: 'm0001', endId: 'm0001', summary: 'S' }])
     expect(await step($)).toMatchObject({ answer: 'model answer' })
     expect(seen.aborts).toEqual([])
-    expect(seen.writes[LOG]).toContain('fork waits')
+    expect(seen.writes[LOG]).toContain('compaction waits')
   })
 
-  test('stops for a fork that pays before the conversation has two answered requests to measure its rate on', async ($, on) => {
+  test('stops for a compaction that pays before the conversation has two answered requests to measure its rate on', async ($, on) => {
     const t = new Transcript()
     t.prompt('goal', 'm0001')
     t.call('Read', { file_path: '/a' }, { ref: 'm0002', output: 'A'.repeat(4000) })
@@ -655,37 +506,68 @@ describe('mid-turn apply', () => {
 })
 
 describe('turn.complete', () => {
-  async function queued($: any, on: On, rowsOf = () => conversation().rows, session?: { id: string; switchOnResume?: boolean }) {
-    const w = world(on, { tokens: 100, rows: rowsOf, session })
+  async function queued($: any, on: On, rowsOf = () => conversation().rows, extra: Partial<World> = {}) {
+    const w = world(on, { tokens: 100, rows: rowsOf, ...extra })
     await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'GOAL: did the thing' }])
+    await compress($, [{ startId: 'm0002', endId: 'm0003', summary: 'GOAL: did the thing' }])
     return w
   }
 
   const settlesFirst = { name: 'above', tier: 'prepend' as const, register(on: On) { on('turn.complete', (_$, e, next) => { void next(e).catch(() => undefined); return { text: e.answer } }) } }
-  test('an abandoned turn end does not fork: the queue waits for the next turn end', { plugins: [settlesFirst] }, async ($, on) => {
+  test('an abandoned turn end does not compact: the queue waits for the next turn end', { plugins: [settlesFirst] }, async ($, on) => {
     const { clock, seen } = await queued($, on)
     await complete($)
     await clock.settle() // dcp's hook runs on after the turn end settled above it
-    expect(clones(seen)).toEqual([])
-    expect(seen.resumes).toEqual([])
+    expect(seen.compactions).toEqual([])
   })
 
-  test('forks the transcript with the range replaced by its summary, strategies applied, and resumes it', async ($, on) => {
+  test('hands the compaction the range as its summary, the strategies applied, and every other message with its handle', async ($, on) => {
     const t = conversation()
     t.call('Read', { file_path: '/a' }, { ref: 'm0004', output: 'AAA again' }) // duplicate of m0002's call, outside the range
-    const { clock, seen } = await queued($, on, () => t.rows)
+    const { seen } = await queued($, on, () => t.rows, {})
     await complete($)
-    await clock.advance(1000)
-    const [path] = clones(seen)
-    const forkId = path.split('/').pop()!.replace('.jsonl', '')
-    const rows = parseTranscript(seen.writes[path], path)
-    expect(clones(seen)).toHaveLength(1)
-    expect(rows[0].message.content).toContain('[Compressed conversation section]\nGOAL: did the thing')
-    expect(indexRows(rows).blocks.has(1)).toBe(true)
-    expect(rows.every((r: any) => r.sessionId === forkId)).toBe(true)
-    expect(seen.resumes).toEqual([`resume ${forkId}`])
-    expect(seen.writes[LOG]).toContain('1 ranges compressed, 1 tool calls pruned')
+    const [out] = seen.compactions
+    const uuids = t.rows.map(r => r.uuid)
+    expect(out.map((m: any) => m.handle ?? m.text.split('\n')[0])).toEqual([uuids[0], '[Compressed conversation section]', uuids[8], uuids[9], uuids[10]])
+    expect(out[1].text).toContain('GOAL: did the thing')
+    expect(seen.writes[LOG]).toContain('1 ranges compressed, 1 tool calls pruned') // the repeated Read
+    expect(seen.writes[sessionFile(ID, 'queue')]).toBe('[]')
+  })
+
+  test('repairs what the compaction wrote, so a restart loads what the model saw: results under their kept calls, fresh message ids', async ($, on) => {
+    const t = conversation()
+    t.call('Bash', { command: 'pwd' }, { ref: 'm0004', output: 'here' }) // kept: its result row points at its call
+    const { seen, transcript } = await queued($, on, () => t.rows, {})
+    await complete($)
+    const rows = transcript()
+    const after = sinceBoundary(rows)
+    const before = rows.slice(0, rows.findIndex(isBoundary))
+    const result = after.find(r => r.type === 'user' && Array.isArray(r.message.content) && r.message.content[0].type === 'tool_result' && r.message.content[0].content === 'here')!
+    const call = after.find(r => r.type === 'assistant' && r.message.content.some((b: any) => b.type === 'tool_use' && b.input.command === 'pwd'))!
+    expect(result.parentUuid).toBe(call.uuid)
+    const oldIds = new Set(before.filter(r => r.type === 'assistant').map(r => r.message.id))
+    expect(after.filter(r => r.type === 'assistant').every(r => !oldIds.has(r.message.id))).toBe(true)
+    expect(after.filter(r => r.type === 'assistant').every(r => r.message.id.length === 28)).toBe(true)
+    expect(seen.patches.length).toBeGreaterThan(0)
+  })
+
+  test('patches only what the compaction wrote, leaving what the session appended after it alone', async ($, on) => {
+    const t = conversation()
+    t.call('Bash', { command: 'pwd' }, { ref: 'm0004', output: 'here' })
+    const later = new Transcript()
+    later.text('written after the compaction', t.rows.find(r => r.type === 'assistant')!.message.id) // shares an old id: not the repair's to fix
+    const { transcript } = await queued($, on, () => t.rows, { appended: later.rows })
+    await complete($)
+    expect(transcript().at(-1)).toEqual(later.rows[0])
+  })
+
+  test('a transcript the repair cannot patch fails loudly, after the queue went with the compaction that applied it', async ($, on) => {
+    const t = conversation()
+    t.call('Bash', { command: 'pwd' }, { ref: 'm0004', output: 'here' })
+    const { seen } = await queued($, on, () => t.rows, { writeExit: 1 })
+    await complete($)
+    expect(seen.toasts.at(-1)).toMatch(/^dcp: could not repair the transcript .+ at byte \d+: exit 1, full$/)
+    expect(seen.writes[sessionFile(ID, 'queue')]).toBe('[]')
   })
 
   const bigConversation = () => {
@@ -697,165 +579,97 @@ describe('turn.complete', () => {
     return t
   }
 
-  test('writes the outputs a range saves into dcp-outputs before the fork, which keeps their paths', async ($, on) => {
+  test('writes the outputs a range saves into dcp-outputs, named in its summary', async ($, on) => {
     const t = bigConversation()
-    const { clock, seen } = world(on, { tokens: 100, rows: () => t.rows })
+    const { seen } = world(on, { tokens: 100, rows: () => t.rows })
     await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'GOAL', save: ['m0003'] }])
+    await compress($, [{ startId: 'm0002', endId: 'm0003', summary: 'GOAL', save: ['m0003'] }])
     await complete($)
-    await clock.advance(1000)
     const saved = `${PROJECTS}/-work-proj/dcp-outputs/${indexRows(t.rows).units.get('m0003')!.call!.id}.txt`
     expect(seen.shell[0]).toEqual(['mkdir', '-p', `${PROJECTS}/-work-proj/dcp-outputs`])
     expect(seen.writes[saved]).toBe('B'.repeat(4000))
-    expect(Object.keys(seen.writes).indexOf(saved)).toBeLessThan(Object.keys(seen.writes).indexOf(clones(seen)[0]))
-    expect(seen.writes[clones(seen)[0]]).toContain(`### Saved output: Bash ls\\n${saved}`)
+    expect(seen.compactions[0].some((m: any) => m.text.includes(`### Saved output: Bash ls\n${saved}`))).toBe(true)
   })
 
-  test('after the switch, toasts the saving and pins it for the new session, not before', async ($, on) => {
-    const t = bigConversation()
-    const session = { id: ID, switchOnResume: true }
-    const { clock, seen } = await queued($, on, () => t.rows, session)
+  test('toasts the saving and pins it', async ($, on) => {
+    const { seen } = await queued($, on, () => bigConversation().rows)
     await complete($)
-    expect(seen.toasts).toEqual([])
-    expect(await hintTail($, seen)).not.toMatch(/compressed/)
-    await clock.advance(1000)
     expect(seen.toasts).toHaveLength(1)
-    expect(seen.toasts[0]).toMatch(/^dcp: compressed 1 range\(s\), pruned 0 tool call\(s\): ~2\.\dk removed \(estimated; measured at the next reply\)$/)
+    expect(seen.toasts[0]).toMatch(/^dcp: compressed 1 range\(s\), pruned 0 tool call\(s\): ~2\.\dk removed \(estimated\)$/)
     expect(await hintTail($, seen)).toMatch(/^dcp: compressed ~2\.\dk \(estimate\)$/)
-    expect(session.id).not.toBe(ID)
-    expect(`dcp: ${seen.writes[`${HOME}/.claude/dcp-status-${session.id}`]}`).toBe(await hintTail($, seen))
+    expect(`dcp: ${seen.writes[STATUS]}`).toBe(await hintTail($, seen))
     expect(seen.writes[LOG]).toMatch(/~2\.\dk removed \(estimated; measured at the next reply\), cache rewrite ~\d+/)
   })
 
-
-  test('a fork that would remove far less than it makes the cache rewrite waits, queue and all', async ($, on) => {
+  test('a compaction that would remove far less than it makes the cache rewrite waits, queue and all', async ($, on) => {
     const t = tailHeavy()
-    const { clock, seen } = world(on, { tokens: 100, rows: () => t.rows })
+    const { seen } = world(on, { tokens: 100, rows: () => t.rows })
     await start($)
     await compress($, [{ startId: 'm0002', endId: 'm0002', summary: 'read' }])
     await complete($)
-    await clock.advance(1000)
-    expect(clones(seen)).toEqual([])
-    expect(seen.resumes).toEqual([])
-    expect(seen.writes[LOG]).toMatch(/fork waits: it would remove ~\d+ and make the cache rewrite ~2\.\dk \(minRemovedShare 0\.5\)/)
+    expect(seen.compactions).toEqual([])
+    expect(seen.writes[LOG]).toMatch(/compaction waits: it would remove ~\d+ and make the cache rewrite ~2\.\dk \(minRemovedShare 0\.5\)/)
+    expect(seen.writes[LOG]).toContain('compaction skipped: dcp: the queued compression does not pay for its cache rewrite yet')
     await compress($, [{ startId: 'm0003', endId: 'm0003', summary: 'listing' }])
     await complete($)
-    await clock.advance(1000)
-    expect(clones(seen)).toHaveLength(1)
+    expect(seen.compactions).toHaveLength(1)
   })
 
-  test('a fork of a conversation with no rate to turn characters into tokens yet is made and sized in characters', async ($, on) => {
+  test('a compaction of a conversation with no rate to turn characters into tokens yet is made and sized in characters', async ($, on) => {
     const t = new Transcript()
     t.prompt('goal '.repeat(400), 'm0001')
     t.text('all done')
-    const session = { id: ID, switchOnResume: true }
-    const { clock, seen } = world(on, { tokens: 100, rows: () => t.rows, session })
+    const { seen } = world(on, { tokens: 100, rows: () => t.rows })
     await start($)
     await compress($, [{ startId: 'm0001', endId: 'm0001', summary: 'goal' }])
     await complete($)
-    await clock.advance(1000)
-    expect(session.id).not.toBe(ID)
-    expect(seen.toasts[0]).toMatch(/: \d+ characters removed \(estimated; measured at the next reply\)$/)
+    expect(seen.toasts[0]).toMatch(/: \d+ characters removed \(estimated\)$/)
     expect(await hintTail($, seen)).toMatch(/^dcp: compressed \d+ characters \(estimate\)$/)
-    expect(JSON.parse(seen.writes[sessionFile(session.id, 'stats')]!).segments.at(-1)).not.toHaveProperty('estimated')
+    expect(JSON.parse(seen.writes[sessionFile(ID, 'stats')]!).segments.at(-1)).not.toHaveProperty('estimated')
   })
 
-  test('a fork over the max limit is made however little it removes', async ($, on) => {
+  test('a compaction over the max limit is made however little it removes', async ($, on) => {
     const t = tailHeavy()
-    const { clock, seen } = world(on, { tokens: 110000, rows: () => t.rows })
+    const { seen } = world(on, { tokens: 110000, rows: () => t.rows })
     await start($)
     await compress($, [{ startId: 'm0002', endId: 'm0002', summary: 'read' }])
     await complete($)
-    await clock.advance(1000)
-    expect(clones(seen)).toHaveLength(1)
-  })
-
-  test('puts the unsent draft back in the prompt box once the switch happened, not before', async ($, on) => {
-    const session = { id: ID, switchOnResume: true }
-    const { clock, seen } = world(on, { tokens: 100, rows: () => conversation().rows, session, draft: 'half-typed message' })
-    await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'done' }])
-    await complete($)
-    expect(seen.fills).toEqual([])
-    await clock.advance(1000)
-    expect(seen.fills).toEqual(['half-typed message'])
-  })
-
-  test('does not overwrite a newer draft entered while resume runs', async ($, on) => {
-    const session = { id: ID, switchOnResume: true }
-    const w: World = { tokens: 100, rows: () => conversation().rows, session, draft: 'earlier draft' }
-    w.duringResume = () => { w.draft = 'newer draft' }
-    const { clock, seen } = world(on, w)
-    await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'done' }])
-    await complete($)
-    await clock.advance(1000)
-    expect(seen.fills).toEqual([])
-    expect(w.draft).toBe('newer draft')
-    expect(seen.toasts).toContainEqual(expect.stringContaining('earlier draft'))
-  })
-
-  test('leaves the box alone when there was no draft', async ($, on) => {
-    const session = { id: ID, switchOnResume: true }
-    const { clock, seen } = world(on, { tokens: 100, rows: () => conversation().rows, session })
-    await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'done' }])
-    await complete($)
-    await clock.advance(1000)
-    expect(seen.fills).toEqual([])
-  })
-
-  test('reports loudly, with the draft, when the box does not take it back', async ($, on) => {
-    const session = { id: ID, switchOnResume: true }
-    const { clock, seen } = world(on, { tokens: 100, rows: () => conversation().rows, session, draft: 'half-typed message', fillRefusal: 'dialog' })
-    await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'done' }])
-    await complete($)
-    await clock.advance(1000)
-    expect(seen.toasts.at(-1)).toBe('dcp: could not put the unsent draft back after the switch (refused by a hook); it was: half-typed message')
+    expect(seen.compactions).toHaveLength(1)
   })
 
   test('reports growth when the summary is larger than what it replaces', async ($, on) => {
-    const session = { id: ID, switchOnResume: true }
-    const { clock, seen } = world(on, { tokens: 110000, rows: () => conversation().rows, session })
+    const { seen } = world(on, { tokens: 110000, rows: () => conversation().rows })
     await start($)
     await compress($, [{ startId: 'm0002', endId: 'm0002', summary: 'verbose '.repeat(500) }])
     await complete($)
-    await clock.advance(1000)
-    expect(seen.toasts[0]).toMatch(/: ~\d+ added \(estimated/)
+    expect(seen.toasts[0]).toMatch(/: ~\d+ added \(estimated\)/)
   })
 
   const answered = (usage: Partial<TurnUsage>) => ({ type: 'assistant', uuid: 'new1', parentUuid: null, sessionId: 's', message: { id: 'new', role: 'assistant', content: [{ type: 'text', text: 'hi' }], usage } })
   const turnUsage = (over: Partial<TurnUsage> = {}): TurnUsage => ({ input_tokens: 5, output_tokens: 7, cache_read_input_tokens: 20, cache_creation_input_tokens: 30, ...over })
 
-  test("the first reply after the switch settles the fork from the API's count of its first request, and the total stays for later turns", async ($, on) => {
+  test("the first reply after a compaction settles it from the API's count of its first request, and the total stays for later turns", async ($, on) => {
     const t = bigConversation()
-    const session = { id: ID, switchOnResume: true }
-    const placeholder = { ...answered(turnUsage({ input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })), message: { id: 'synthetic', model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text: 'No response requested.' }], usage: turnUsage({ input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 }) } }
-    const w = world(on, { tokens: 100, rows: () => t.rows, session, appended: [placeholder, answered(turnUsage())] })
+    const zero = turnUsage({ input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })
+    const placeholder = { ...answered(zero), message: { id: 'synthetic', model: '<synthetic>', role: 'assistant', content: [{ type: 'text', text: 'No response requested.' }], usage: zero } }
+    const { seen } = world(on, { tokens: 100, rows: () => t.rows, appended: [placeholder, answered(turnUsage())] })
     await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'GOAL: did the thing' }])
+    await compress($, [{ startId: 'm0002', endId: 'm0003', summary: 'GOAL: did the thing' }])
     await complete($)
-    await w.clock.advance(1000)
     await complete($, 'anything', turnUsage())
-    expect(await hintTail($, w.seen)).toBe('dcp: context 100 / 200.0k (0%) · saved 45 so far')
-    expect((await ($ as any).command.run({ command: 'dcp-stats', args: '' })).text).toContain('fork removed 45 of 100, its first request wrote 30 to the cache')
+    expect(await hintTail($, seen)).toBe('dcp: context 100 / 200.0k (0%) · saved 45 so far')
+    expect((await ($ as any).command.run({ command: 'dcp-stats', args: '' })).text).toContain('compaction removed 45 of 100, its first request wrote 30 to the cache')
     await complete($, 'again', turnUsage())
-    expect(await hintTail($, w.seen)).toBe('dcp: context 100 / 200.0k (0%) · saved 45 so far')
+    expect(await hintTail($, seen)).toBe('dcp: context 100 / 200.0k (0%) · saved 45 so far')
   })
 
-  test('a counted reply with no answered request in the forked transcript is an error, not a guess', async ($, on) => {
-    const t = bigConversation()
-    const session = { id: ID, switchOnResume: true }
-    const w = world(on, { tokens: 100, rows: () => t.rows, session })
-    await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'GOAL: did the thing' }])
+  test('a counted reply with no answered request after the compaction is an error, not a guess', async ($, on) => {
+    const { clock, seen } = await queued($, on, () => bigConversation().rows)
     await complete($)
-    await w.clock.advance(1000)
     const done = complete($, 'anything', turnUsage())
-    for (let i = 0; i < 10; i++) await w.clock.advance(500)
+    for (let i = 0; i < 10; i++) await clock.advance(500)
     await done
-    expect(w.seen.toasts.at(-1)).toMatch(/^dcp: no answered request after the \d+ rows the fork copied$/)
+    expect(seen.toasts.at(-1)).toMatch(/^dcp: no answered request after the \d+ rows the compaction wrote$/)
   })
 
   test('with nothing queued, pins the real context size and the saving so far, per session', async ($, on) => {
@@ -881,98 +695,57 @@ describe('turn.complete', () => {
     expect(seen.writes[STATUS]).toBeUndefined()
   })
 
-  test('logs a switch that happened', async ($, on) => {
-    const { clock, seen } = await queued($, on, undefined, { id: ID, switchOnResume: true })
-    await complete($)
-    await clock.advance(1000)
-    expect(seen.writes[LOG]).toMatch(/now in [0-9a-f-]{36}, forked from old-id/)
-    expect(seen.toasts.filter(t => t.includes('did not happen'))).toEqual([])
-  })
-
-  test('reports a resume that left the session where it was', async ($, on) => {
-    const { clock, seen } = await queued($, on)
-    await complete($)
-    await clock.advance(1000)
-    expect(seen.toasts.at(-1)).toMatch(/^dcp: switch to [0-9a-f-]{36} did not happen; session is old-id$/)
-  })
-
   test("keeps each session's queue to itself", async ($, on) => {
     const session = { id: ID }
-    const { clock, seen } = await queued($, on, undefined, session)
+    const { seen } = await queued($, on, undefined, { session })
     session.id = 'someone-else'
     await complete($)
-    await clock.advance(1000)
-    expect(clones(seen)).toEqual([])
-    expect(seen.resumes).toEqual([])
+    expect(seen.compactions).toEqual([])
     session.id = ID
     await complete($)
-    await clock.advance(1000)
-    expect(clones(seen)).toHaveLength(1)
+    expect(seen.compactions).toHaveLength(1)
   })
 
   test('with nothing queued, does nothing', async ($, on) => {
-    const { clock, seen } = world(on, { tokens: 100, rows: () => conversation().rows })
+    const { seen } = world(on, { tokens: 100, rows: () => conversation().rows })
     await start($)
     await complete($)
-    await clock.advance(1000)
-    expect(clones(seen)).toEqual([])
-    expect(seen.resumes).toEqual([])
-  })
-
-  for (const status of ['pending', 'running', 'waiting'] as const) {
-    test(`holds the queue while a subagent is ${status}, and forks once none is`, async ($, on) => {
-      const w: World = { tokens: 100, rows: () => conversation().rows, agents: [{ id: 'sub', status }] }
-      const { clock, seen } = world(on, w)
-      await start($)
-      await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'GOAL: did the thing' }])
-      await complete($)
-      await clock.advance(1000)
-      expect(clones(seen)).toEqual([])
-      w.agents = [{ id: 'sub', status: 'completed' }]
-      await complete($)
-      await clock.advance(1000)
-      expect(clones(seen)).toHaveLength(1)
-    })
-  }
-
-  test('forks while the only agents are idle or ended', async ($, on) => {
-    const w: World = { tokens: 100, rows: () => conversation().rows, agents: ['idle', 'completed', 'failed', 'killed'].map((status, i) => ({ id: `a${i}`, status: status as any })) }
-    const { clock, seen } = world(on, w)
-    await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'GOAL: did the thing' }])
-    await complete($)
-    await clock.advance(1000)
-    expect(clones(seen)).toHaveLength(1)
+    expect(seen.compactions).toEqual([])
   })
 
   test('ignores turns that did not end in an answer and keeps the queue for the next one', async ($, on) => {
-    const { clock, seen } = await queued($, on)
+    const { seen } = await queued($, on)
     await $.turn.complete({ answer: '', durationMs: 1, isAborted: true, turnId: 't', reason: 'aborted' })
-    expect(clones(seen)).toEqual([])
+    expect(seen.compactions).toEqual([])
     await complete($)
-    await clock.advance(1000)
-    expect(clones(seen)).toHaveLength(1)
+    expect(seen.compactions).toHaveLength(1)
   })
 
-  test('a transcript that never reaches the final answer fails loudly and does not switch', async ($, on) => {
+  test('a transcript that never reaches the final answer fails loudly and does not compact', async ($, on) => {
     const { clock, seen } = await queued($, on)
     const run = complete($, 'an answer the transcript lacks')
     await clock.advance(10_000)
     await run
     expect(seen.toasts[0]).toContain('lags the session')
-    expect(seen.resumes).toEqual([])
-    expect(clones(seen)).toEqual([])
+    expect(seen.compactions).toEqual([])
   })
-  test('a fork that cannot be written fails loudly and does not switch', async ($, on) => {
-    const w: World = { tokens: 100, rows: () => conversation().rows }
-    const { clock, seen } = world(on, w)
+})
+
+describe('session.compact', () => {
+  test('a compaction dcp did not start (/compact, the engine\'s threshold) drops the queue, whose ranges it no longer matches', async ($, on) => {
+    const { seen } = world(on, { tokens: 100, rows: () => conversation().rows })
     await start($)
-    await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'GOAL: did the thing' }])
-    w.writeExit = 1
-    await complete($)
-    await clock.advance(1000)
-    expect(seen.toasts[0]).toContain('could not write the transcript')
-    expect(seen.resumes).toEqual([])
+    await compress($, [{ startId: 'm0002', endId: 'm0003', summary: 'S' }])
+    await $.session.compact({ trigger: 'manual' } as any)
+    expect(seen.writes[sessionFile(ID, 'queue')]).toBe('[]')
+  })
+
+  test("a subagent's compaction leaves the queue alone", async ($, on) => {
+    const { seen } = world(on, { tokens: 100, rows: () => conversation().rows })
+    await start($)
+    await compress($, [{ startId: 'm0002', endId: 'm0003', summary: 'S' }])
+    await $.session.compact({ trigger: 'manual', agentId: 'sub' } as any)
+    expect(JSON.parse(seen.writes[sessionFile(ID, 'queue')]!)).toHaveLength(1)
   })
 })
 
@@ -1053,7 +826,7 @@ describe('/dcp-prune', () => {
     expect(seen.aborts).toEqual([])
   })
 
-  test('forks although it would remove far less than it makes the cache rewrite, once', async ($, on) => {
+  test('compacts although it would remove far less than it makes the cache rewrite, once', async ($, on) => {
     const t = tailHeavy()
     const { clock, seen } = world(on, { tokens: 100, rows: () => t.rows })
     await start($)
@@ -1061,13 +834,13 @@ describe('/dcp-prune', () => {
     await compress($, [{ startId: 'm0002', endId: 'm0002', summary: 'read' }])
     await complete($)
     await clock.advance(1000)
-    expect(clones(seen)).toHaveLength(1)
-    expect(seen.writes[LOG]).not.toContain('fork waits')
-    await compress($, [{ startId: 'm0002', endId: 'm0002', summary: 'read again' }])
+    expect(seen.compactions).toHaveLength(1)
+    expect(seen.writes[LOG]).not.toContain('compaction waits')
+    await compress($, [{ startId: 'm0001', endId: 'm0001', summary: 'goal' }])
     await complete($)
     await clock.advance(1000)
-    expect(clones(seen)).toHaveLength(1)
-    expect(seen.writes[LOG]).toContain('fork waits')
+    expect(seen.compactions).toHaveLength(1)
+    expect(seen.writes[LOG]).toContain('compaction waits')
   })
 
   test('a prune that queued nothing does not make a later, smaller compress skip the check', async ($, on) => {
@@ -1079,7 +852,7 @@ describe('/dcp-prune', () => {
     await compress($, [{ startId: 'm0002', endId: 'm0002', summary: 'read' }])
     await complete($)
     await clock.advance(1000)
-    expect(clones(seen)).toEqual([])
+    expect(seen.compactions).toEqual([])
   })
 })
 
@@ -1104,7 +877,7 @@ describe('classic.Stop', () => {
     expect(block).not.toContain('context over max')
   })
 
-  test('a compress made after the hold-back forks at the turn end: the turn is not stopped, nothing is asked to continue', async ($, on) => {
+  test('a compress made after the hold-back compacts at the turn end: the turn is not stopped, nothing is asked to continue', async ($, on) => {
     const { clock, seen } = await toolTurn($, on, 30000)
     await stop($)
     await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'S' }])
@@ -1112,7 +885,7 @@ describe('classic.Stop', () => {
     expect(seen.aborts).toEqual([])
     await complete($)
     await clock.advance(1000)
-    expect(clones(seen)).toHaveLength(1)
+    expect(seen.compactions).toHaveLength(1)
     expect(seen.prompts).toEqual([])
   })
 
@@ -1153,8 +926,8 @@ describe('classic.Stop', () => {
     expect(seen.toasts).toEqual([])
   })
 
-  test('lets the stop through while the engine still counts the old session: the last fork has not seen its first request', async ($, on) => {
-    await toolTurn($, on, 160000, { [sessionFile(ID, 'stats')]: JSON.stringify(recordFork(emptyStats(), { before: 1, estimated: 1, copied: 1, gone: [] })) })
+  test('lets the stop through while the engine still counts the old session: the last compaction has not seen its first request', async ($, on) => {
+    await toolTurn($, on, 160000, { [sessionFile(ID, 'stats')]: JSON.stringify(recordCompaction(emptyStats(), { before: 1, estimated: 1, copied: 1, gone: [] })) })
     expect((await stop($)).block).toBeUndefined()
   })
 
