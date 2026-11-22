@@ -582,10 +582,10 @@ async function sharedSessionError($: Dollar): Promise<string | undefined> {
   return `your prompt was not sent: this session (${id}) is also open in another Claude Code process, ${others.map(named).join(', ')}, and both writing its history corrupts it. This one is ${self ? named(self) : `pid ${own}`}. Close one of them, then send your prompt again.`
 }
 
-/** A `-p` or SDK run never uses the compressed session, so it pays no tokens for dcp unless DCP_HEADLESS=1 asks for it. */
+/** dcp is off in a `-p` or SDK run: Claude Code refuses a plugin's compaction there (2.1.326), so no compression could apply. */
 async function startSession($: Dollar, config: Config, state: State, isInteractive: boolean) {
   state.active = false
-  if (!isInteractive && (await $.env.get('DCP_HEADLESS')) !== '1') return
+  if (!isInteractive) return
   state.active = true
   resetTurn(state)
   await $.command.register({ name: 'dcp-prune', description: 'Ask the model to compress closed work now', argumentHint: '[hint]' })

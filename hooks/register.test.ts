@@ -21,7 +21,7 @@ describe('session.start', () => {
     expect(spec.inputSchema.properties.content.items.required).toEqual(['startId', 'endId'])
   })
 
-  test('a headless run (-p, SDK) gets no tool, system prompt, id tag or stop hold-back unless DCP_HEADLESS=1', async ($, on) => {
+  test('a headless run (-p, SDK) gets no tool, system prompt, id tag or stop hold-back: Claude Code refuses it a compaction', async ($, on) => {
     const { seen } = world(on, { tokens: 30000, rows: () => conversation().rows })
     await start($, false)
     await $.tool.call({ tool: 'Read', file_path: '/x' })
@@ -31,12 +31,6 @@ describe('session.start', () => {
     expect(sections.map((s: any) => s.id)).toEqual(['base'])
     expect((await submit($)).context).toBeUndefined()
     expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
-  })
-
-  test('DCP_HEADLESS=1 makes a headless run use dcp as an interactive one does', async ($, on) => {
-    const { seen } = world(on, { rows: () => conversation().rows, env: { DCP_HEADLESS: '1' } })
-    await start($, false)
-    expect(seen.tools.map((t: any) => t.name)).toEqual(['compress'])
   })
 
   test('continues message numbering after the highest id in an existing transcript', async ($, on) => {
