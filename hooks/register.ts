@@ -35,7 +35,7 @@ const OUTPUTS = 'dcp-outputs'
 /** The most bytes one read or one write of the transcript moves: `$.fs.read` and `$.process.run`'s stdin copy at most 4 MiB. */
 const CHUNK_BYTES = 1 << 20
 /** Tool results into a turn after which, over the min limit, the model is reminded to compress what has closed. */
-const ITERATION_NUDGE_AFTER = 15
+const ITERATION_NUDGE_AFTER = 8
 
 const INPUT_SCHEMA = {
   type: 'object',

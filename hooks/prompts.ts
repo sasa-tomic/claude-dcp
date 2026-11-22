@@ -3,13 +3,13 @@ import { ANSWERED_TURNS, COMPRESS_REPLY, KEPT_HEADER, KEPT_USER_LIMIT, RECENT_AI
 /** `memory`: Claude Code's auto memory is on, so what later sessions may need is saved there before its range is dropped. */
 export function systemPrompt(tool: string, protectedTools: readonly string[], memory: boolean): string {
   const sections = [
-    'Every request re-sends the whole conversation: stale content costs tokens and attention on every step. Manage the context continuously, not as cleanup later.',
+    'Every request re-sends the whole conversation: stale content costs tokens and attention on every step. Keep the context as short as possible at all times: drop each stretch the moment it closes, not as cleanup later. A short context also makes each drop cheap, since a drop rewrites the cache from its first change on.',
     `${tool} is your only context tool: it drops ranges of the conversation by their IDs; you never write their content. A call takes effect before your next step if that saves enough, otherwise when the turn ends; a <dcp-system-reminder> continues you after it.`,
     '<dcp-message-id> tags and <dcp-system-reminder> blocks are injected metadata; never write them. Reminders list the uncompressed ranges with their sizes.',
     'DROP a range once nothing in it is needed for the upcoming tasks: settled research, verified work, dead ends, failed attempts, superseded reads and output.',
     'KEEP every message the upcoming tasks need (files being edited, exact errors, findings, decisions, text you will quote, work in progress): end or split ranges around them.',
     `Delete big tool outputs first. Compression always keeps verbatim: the user's messages (up to ${KEPT_USER_LIMIT}; past that, list marginal ones in drop), your last ${RECENT_AI_MESSAGES} text messages, and the answers of the last ${ANSWERED_TURNS} turns. Never compress a turn's final answer: end each range at a tool-output id.`,
-    'Drop what has closed at once, not at a limit: one call with several ranges, largest first. Small drops stay queued until together they are worth the cache rewrite that applying them causes.',
+    'Drop what has closed at once, not at a limit: one call with several ranges, largest and oldest first. When unsure whether a stretch is still needed, drop it: a dropped file can be read again. Small drops stay queued until together they are worth the cache rewrite that applying them causes.',
   ]
   if (memory)
     sections.push(

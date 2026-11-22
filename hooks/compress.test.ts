@@ -89,6 +89,13 @@ describe('kept verbatim', () => {
     expect(p.kept).toBe(`${KEPT_HEADER}\n### User message m0001\nbuild X\n\n### User message m0003\nalso Y`)
   })
 
+  test('passes on a merged block\'s kept part without the system reminders its message carried', () => {
+    const t = new Transcript()
+    t.block(1, `old\n\n${KEPT_HEADER}\n### User message m0001\nfirst\n\n<system-reminder>\nCLAUDE.md body\n</system-reminder>\n### AI message\nsaid`)
+    t.prompt('go', 'm0002')
+    expect(plan(t, [range('b1', 'm0002')])[0].kept).toBe(`${KEPT_HEADER}\n### User message m0001\nfirst\n\n### AI message\nsaid`)
+  })
+
   test('keeps outputs of protected tools and of calls touching protected files, in conversation order', () => {
     const t = new Transcript()
     t.prompt('go', 'm0001')

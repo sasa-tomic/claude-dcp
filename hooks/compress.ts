@@ -53,6 +53,8 @@ const HEAD_LINE = new RegExp(`^${ITEM_HEAD}`, 'gm')
 const LAUNCH_ITEM = /^### Tool: \S+\nAsync agent launched successfully\./
 const BLOCK_HEAD = /^\s*\[Compressed conversation(?: section)?(?: b\d+)?\]\s*/i
 const BLOCK_TAIL = /\s*<dcp-message-id>b\d+<\/dcp-message-id>\s*$/i
+// attachments a block's message carried (instructions, hook context, environment notes): stale once the block is inside a range
+const REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>\n*/g
 
 const bullets = (issues: string[]) => (issues.length === 1 ? issues[0] : issues.map(issue => `- ${issue}`).join('\n'))
 const unwrap = (text: string) => text.replace(BLOCK_HEAD, '').replace(BLOCK_TAIL, '').trim()
@@ -74,7 +76,7 @@ function keptItem(text: string, row: number): Kept {
 
 /** The items a block carries verbatim, at the block's row: those after its first KEPT_HEADER line; a block without one carries none. */
 export function keptOf(text: string, row: number): Kept[] {
-  const part = unwrap(text).split(KEPT_SPLIT).slice(1).join(KEPT_HEADER).trim()
+  const part = unwrap(text).replace(REMINDER, '').split(KEPT_SPLIT).slice(1).join(KEPT_HEADER).trim()
   return part
     .split(ITEM_SPLIT)
     .map(text => text.trim())

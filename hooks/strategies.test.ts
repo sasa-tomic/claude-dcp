@@ -3,7 +3,7 @@ import { describe, expect, test } from 'claude-code/testing'
 import { indexRows } from './model'
 import { Transcript } from './rows.fixture'
 import { PRUNED_STOP_FEEDBACK, staleReminders, PRUNED_TOOL_ERROR_INPUT, PRUNED_TOOL_OUTPUT, PRUNED_QUESTION_INPUT, applyPrunes, markPruned } from './strategies'
-import { COMPRESS_TOOL } from './model'
+import { COMPRESS_TOOL, promptText } from './model'
 
 const cfg = { deduplication: true, purgeErrors: true, purgeErrorsTurns: 2, protectedFilePatterns: ['**/*.env'] }
 
@@ -68,6 +68,15 @@ describe('applyPrunes', () => {
 })
 
 describe('stale reminders', () => {
+  test("strips the system reminders a compressed block's message carried, and leaves a clean block alone", () => {
+    const t = new Transcript()
+    t.block(1, 'kept\n<system-reminder>\nCLAUDE.md body\n</system-reminder>\nmore') // 0 block, 1 tag
+    t.block(2, 'clean') // 2, 3
+    const out = applyPrunes(t.rows, indexRows(t.rows), new Set())
+    expect(promptText(out[0])).toBe(promptText(t.rows[0])!.replace('<system-reminder>\nCLAUDE.md body\n</system-reminder>\n', ''))
+    expect(out[2]).toBe(t.rows[2])
+  })
+
   test("strips this plugin's nudges to their id and stubs its end-of-turn prompts; other hook context and feedback stay", () => {
     const t = new Transcript()
     const nudge = '<dcp-system-reminder>\nCompress now\n</dcp-system-reminder>'

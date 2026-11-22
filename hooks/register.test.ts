@@ -292,19 +292,19 @@ describe('tool.call tagging and nudges', () => {
     expect((await $.tool.call({ tool: 'Read', file_path: '/x' })).context).toHaveLength(1)
   })
 
-  test('between the limits, sends the iteration nudge from the 15th result of a turn on, every nudgeFrequency results', async ($, on) => {
-    world(on, { tokens: 70000, rows: () => conversation().rows })
+  test('between the limits, sends the iteration nudge from the 8th result of a turn on, every nudgeFrequency results', async ($, on) => {
+    world(on, { tokens: 40000, rows: () => conversation().rows })
     await start($)
     const contexts = []
     for (let i = 0; i < 20; i++) contexts.push((await $.tool.call({ tool: 'Read', file_path: '/x' })).context!)
-    expect(contexts.map(c => c.length)).toEqual([...Array(14).fill(1), 2, 1, 1, 1, 1, 2])
-    expect(contexts[14][0]).toContain('working for a while since the last user message')
+    expect(contexts.map(c => c.length)).toEqual([...Array(7).fill(1), 2, 1, 1, 1, 1, 2, 1, 1, 1, 1, 2, 1, 1])
+    expect(contexts[7][0]).toContain('working for a while since the last user message')
     await submit($)
     expect((await $.tool.call({ tool: 'Read', file_path: '/x' })).context).toHaveLength(1)
   })
 
   test('under the min limit, sends no nudge however many results followed the prompt', async ($, on) => {
-    world(on, { tokens: 40000, rows: () => conversation().rows })
+    world(on, { tokens: 20000, rows: () => conversation().rows })
     await start($)
     const counts = []
     for (let i = 0; i < 20; i++) counts.push((await $.tool.call({ tool: 'Read', file_path: '/x' })).context!.length)
@@ -828,7 +828,7 @@ describe('classic.Stop', () => {
   }
 
   test('under the min limit, holds the stop back once with the drop prompt: dead stretches only', async ($, on) => {
-    await toolTurn($, on, 30000)
+    await toolTurn($, on, 20000)
     const { block } = await stop($)
     expect(block).toContain('DROP')
     expect(block).toContain('mcp__dcp__compress')
@@ -896,7 +896,7 @@ describe('classic.Stop', () => {
   })
 
   test('lets the stop through when nothing was compressible: no tool result since the prompt, under the min limit', async ($, on) => {
-    world(on, { tokens: 30000, rows: () => conversation().rows })
+    world(on, { tokens: 20000, rows: () => conversation().rows })
     await start($)
     await submit($)
     expect((await stop($)).block).toBeUndefined()

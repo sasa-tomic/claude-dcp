@@ -1,4 +1,4 @@
-import { COMPRESS_TOOL, type Index, type ToolCall } from './model'
+import { COMPRESSED_BLOCK_HEADER, COMPRESS_TOOL, type Index, type ToolCall, promptText } from './model'
 import { isProtected } from './protected'
 import type { Row } from './rows'
 
@@ -10,6 +10,10 @@ export const PRUNED_STOP_FEEDBACK = 'Stop hook feedback:\n[dcp prompt pruned: it
 const REMINDER = /<dcp-system-reminder>[\s\S]*?<\/dcp-system-reminder>\n?/g
 const isNudge = (row: Row) => row.type === 'attachment' && row.attachment?.type === 'hook_additional_context' && Array.isArray(row.attachment.content) && row.attachment.content.some((c: string) => c.includes('<dcp-system-reminder>'))
 const isStopFeedback = (row: Row) => row.type === 'user' && row.isMeta === true && typeof row.message?.content === 'string' && row.message.content.startsWith('Stop hook feedback:') && row.message.content.includes(COMPRESS_TOOL) && row.message.content !== PRUNED_STOP_FEEDBACK
+
+// what a compressed block's message carried of Claude Code's own context (instructions, hook context, environment notes): sent anew after every compaction
+const SYSTEM_REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>\n*/g
+const isLadenBlock = (row: Row) => promptText(row)?.startsWith(COMPRESSED_BLOCK_HEADER) === true && promptText(row)!.includes('<system-reminder>')
 
 /** This plugin's nudges and end-of-turn prompts: each is rebuilt from the current state when due, so any in the transcript has been answered. */
 export const staleReminders = (rows: readonly Row[]): number[] => rows.flatMap((row, i) => (isNudge(row) || isStopFeedback(row) ? [i] : []))
@@ -54,6 +58,7 @@ export function applyPrunes(rows: readonly Row[], idx: Index, pruned: ReadonlySe
   const reminders = new Set(staleReminders(rows))
   return rows.map((row, i) => {
     if (reminders.has(i)) return stripReminder(row)
+    if (isLadenBlock(row)) return { ...row, message: { ...row.message, content: promptText(row)!.replace(SYSTEM_REMINDER, '') } }
     const calls = byRow.get(i)
     if (!calls) return row
     const copy: Row = structuredClone(row)

@@ -44,6 +44,11 @@ function built(edited: readonly Row[], group: readonly number[]): SessionMessage
     instructions and tool listings Claude Code supplies) are state the model still needs. */
 const isRemovable = (row: Row) => tagOf(row) !== null || isQueuedCommand(row) || row.attachment?.type === 'total_tokens_reminder'
 
+/** The session context Claude Code attaches anew after every compaction (seen after its boundary in a live session): carried into a
+    message's text it would reach the model twice. */
+const RESUPPLIED = new Set(['environment', 'model', 'deferred_tools_delta', 'agent_listing_delta', 'mcp_instructions_delta', 'skill_listing', 'instructions', 'session_context', 'date', 'remote_session_change', 'prompt_snapshot'])
+const isResupplied = (row: Row) => RESUPPLIED.has(row.attachment?.type) || String(row.attachment?.hookName ?? '').startsWith('SessionStart')
+
 /** The compaction of `rows` that replaces each plan's range with a block (numbered from `nextBlockId` in range order) and
     builds anew each message whose rows, or rows it owns, `edited` (the rows with the strategies applied, same length) changed or a
     range removes. Claude Code drops every attachment of a message it does not keep, so what they said is carried: a message the user
@@ -68,7 +73,8 @@ export function planCompaction(rows: readonly Row[], edited: readonly Row[], pla
       if (owner[plan.s] < 0) throw new Error(`range ${plan.entry.startId}..${plan.entry.endId} (rows ${plan.s}..${plan.e}) holds no message and follows none`)
       following.set(plan.s, block)
     })
-  const changed = new Set(rows.flatMap((row, i) => ((edited[i] !== row || inRange(i)) && owner[i] >= 0 && !fates.has(owner[i]) ? [owner[i]] : [])))
+  // a message owning context Claude Code supplies anew is built anew too, so the old copy goes instead of piling up a copy per compaction
+  const changed = new Set(rows.flatMap((row, i) => ((edited[i] !== row || inRange(i) || isResupplied(row)) && owner[i] >= 0 && !fates.has(owner[i]) ? [owner[i]] : [])))
   for (const m of [...changed].sort((a, b) => a - b)) {
     if (fates.has(m)) continue
     const group = rows[m].type === 'assistant' ? rows.flatMap((row, i) => (row.type === 'assistant' && row.message?.id === rows[m].message.id ? [i] : [])) : [m]
@@ -92,7 +98,7 @@ export function planCompaction(rows: readonly Row[], edited: readonly Row[], pla
       return
     }
     if (following.has(i)) append(m, following.get(i)!)
-    if (m < 0 || !fates.has(m) || (inRange(i) && isRemovable(row))) return
+    if (m < 0 || !fates.has(m) || isResupplied(row) || (inRange(i) && isRemovable(row))) return
     if (isQueuedCommand(row)) return append(m, { role: 'user', text: blockText(row.attachment.prompt), toolUses: [] })
     const tag = tagOf(row)
     const note = tag === null ? (edited[i].rendered ?? []).map((r: Row) => String(r.content ?? '')).join('') : ''

@@ -64,6 +64,18 @@ describe('planCompaction', () => {
     expect(planCompaction(all, edited, [], 1).fates.get(5)![0].text).toBe(`line 3: error\n${tag('m0003')}`)
   })
 
+  test('carries none of the session context Claude Code attaches anew after a compaction', () => {
+    const { rows } = session()
+    const context = [
+      { type: 'attachment', uuid: 'i', attachment: { type: 'instructions' }, rendered: [{ content: 'CLAUDE.md body' }] },
+      { type: 'attachment', uuid: 's', attachment: { type: 'hook_additional_context', hookName: 'SessionStart', content: ['rules'] }, rendered: [{ content: 'rules' }] },
+    ]
+    const all = [...rows.slice(0, 6), ...context, ...rows.slice(6)]
+    const c = planCompaction(all, all, [], 1)
+    expect(c.fates.get(5)![0].text).toBe(tag('m0003'))
+    expect(c.rows.some(r => r.uuid === 'i' || r.uuid === 's')).toBe(false)
+  })
+
   test('builds an assistant message of several rows as one, with every tool use, when one of its rows changed', () => {
     const t = new Transcript()
     t.prompt('go', 'm0001') // 0, 1
