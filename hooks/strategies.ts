@@ -30,7 +30,7 @@ export const callSignature = (name: string, input: Record<string, any>) => {
 }
 
 const unfoldedCompress = (call: ToolCall) =>
-  call.name === COMPRESS_TOOL && !call.isError && call.resultRow !== undefined && Array.isArray(call.input.content) && call.input.content.some((c: any) => c?.summary !== PRUNED_COMPRESS_SUMMARY)
+  call.name === COMPRESS_TOOL && !call.isError && call.resultRow !== undefined && Array.isArray(call.input.content) && call.input.content.some((c: any) => typeof c?.summary === 'string' && c.summary !== PRUNED_COMPRESS_SUMMARY)
 
 /** The tool call ids whose output (or, for failed calls, input) is pruned: duplicates and old errors; and the compress calls whose
     summaries the fork puts in blocks, every queued range being applied by it. */
@@ -68,7 +68,7 @@ export function applyPrunes(rows: readonly Row[], idx: Index, pruned: ReadonlySe
       if (block.type === 'tool_use' && call.isError) {
         for (const key of Object.keys(block.input)) if (typeof block.input[key] === 'string') block.input[key] = PRUNED_TOOL_ERROR_INPUT
       } else if (block.type === 'tool_use' && call.name === COMPRESS_TOOL) {
-        block.input.content = block.input.content.map((c: Record<string, unknown>) => ({ ...c, summary: PRUNED_COMPRESS_SUMMARY }))
+        block.input.content = block.input.content.map((c: Record<string, unknown>) => (c.summary === undefined ? c : { ...c, summary: PRUNED_COMPRESS_SUMMARY }))
       } else if (block.type === 'tool_use' && call.name === QUESTION_TOOL && block.input.questions !== undefined) {
         block.input.questions = PRUNED_QUESTION_INPUT
       } else if (block.type === 'tool_result' && !call.isError && call.name !== QUESTION_TOOL && !KEPT_OUTPUT_TOOLS.includes(call.name)) {

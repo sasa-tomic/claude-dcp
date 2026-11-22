@@ -46,7 +46,8 @@ describe('range resolution', () => {
     const idx = indexRows(t.rows)
     expect(() => planCompression(t.rows, idx, { topic: ' ', content: [range('m0001', 'm0002')] }, cfg, OUT)).toThrow('topic must be a non-empty string')
     expect(() => planCompression(t.rows, idx, { topic: 'T', content: [] }, cfg, OUT)).toThrow('content must be a non-empty array')
-    expect(() => plan(t, [range('m0001', 'm0002', '  ')])).toThrow('content[0].summary must be a non-empty string')
+    expect(() => plan(t, [range('m0001', 'm0002', '  ')])).toThrow('content[0].summary must be a non-empty string when given; leave it out to drop the range')
+    expect(() => plan(t, [{ ...range('m0001', 'm0002'), summary: 7 as never }])).toThrow('content[0].summary must be a non-empty string when given')
     expect(() => plan(t, [{ ...range('m0001', 'm0002'), drop: 'm0001' as never }])).toThrow('content[0].drop must be an array of user-message IDs')
   })
 
@@ -114,6 +115,16 @@ describe('kept verbatim', () => {
 
   test('a summary alone when nothing is kept', () => {
     expect(plan(session(), [range('m0002', 'm0003')])[0].finalSummary).toBe('S')
+  })
+
+  test('a range without a summary is dropped: its block holds only what is kept verbatim, or nothing', () => {
+    const t = new Transcript()
+    t.prompt('go', 'm0001', 'human')
+    t.call('Bash', { command: 'ls' }, { ref: 'm0002', output: 'o' })
+    t.call('Read', { file_path: '/a' }, { ref: 'm0003', output: 'o' })
+    const [whole] = plan(t, [{ startId: 'm0001', endId: 'm0003' }])
+    expect(whole.finalSummary).toBe(`${KEPT_HEADER}\n### User message m0001\ngo`)
+    expect(plan(t, [{ startId: 'm0002', endId: 'm0003' }])[0].finalSummary).toBe('')
   })
 
   test("keeps the model's last messages, one item per message, and not Claude Code's placeholder answers", () => {

@@ -52,6 +52,12 @@ describe('toolDescription', () => {
     expect(text).toContain('drop: once the conversation keeps more than 30 user messages')
     expect(text).toContain(`one ${TOOL} call`)
   })
+
+  test('says a range without a summary is dropped, and when to leave the summary out', () => {
+    const text = toolDescription(TOOL)
+    expect(text).toContain('Leave summary out to drop a dead range')
+    expect(text).toContain('nothing in it is needed again')
+  })
 })
 
 describe('limitNudge', () => {

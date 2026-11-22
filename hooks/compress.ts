@@ -4,7 +4,8 @@ import { isProtected } from './protected'
 import type { Row } from './rows'
 import { PRUNED_COMPRESS_SUMMARY } from './strategies'
 
-export type Entry = { startId: string; endId: string; summary: string; save?: string[]; drop?: string[] }
+/** A range to compress; without `summary` it is dropped, its block holding only what is kept verbatim. */
+export type Entry = { startId: string; endId: string; summary?: string; save?: string[]; drop?: string[] }
 export type CompressArgs = { topic: string; content: Entry[] }
 export type CompressConfig = {
   protectedTools: readonly string[]
@@ -91,8 +92,10 @@ function checkArgs(args: CompressArgs): void {
   if (typeof args.topic !== 'string' || args.topic.trim() === '') throw new PlanError('topic must be a non-empty string')
   if (!Array.isArray(args.content) || args.content.length === 0) throw new PlanError('content must be a non-empty array')
   args.content.forEach((entry, i) => {
-    for (const field of ['startId', 'endId', 'summary'] as const)
+    for (const field of ['startId', 'endId'] as const)
       if (typeof entry?.[field] !== 'string' || entry[field].trim() === '') throw new PlanError(`content[${i}].${field} must be a non-empty string`)
+    if (entry.summary === undefined) return
+    if (typeof entry.summary !== 'string' || entry.summary.trim() === '') throw new PlanError(`content[${i}].summary must be a non-empty string when given; leave it out to drop the range`)
     if (entry.summary.includes(KEPT_HEADER)) throw new PlanError(`content[${i}].summary must not contain ${KEPT_HEADER}: the environment adds that part`)
     if (entry.summary.includes(PRUNED_COMPRESS_SUMMARY)) throw new PlanError(`content[${i}].summary must not contain ${PRUNED_COMPRESS_SUMMARY}: that marks a pruned earlier call; write the summary of this range`)
     if (entry.save !== undefined && (!Array.isArray(entry.save) || !entry.save.every(ref => typeof ref === 'string'))) throw new PlanError(`content[${i}].save must be an array of tool-output IDs`)
@@ -286,11 +289,12 @@ export function planCompression(rows: readonly Row[], idx: Index, args: Compress
 
   return located.map(({ index, entry, s, e }) => {
     const inside = new Map([...idx.blocks].filter(([, b]) => b.row >= s && b.row <= e).sort((a, b) => a[1].row - b[1].row))
-    const cited = [...inside.keys()].filter(id => new RegExp(`\\(b${id}\\)`).test(entry.summary))
+    const summary = entry.summary?.trim() ?? ''
+    const cited = [...inside.keys()].filter(id => new RegExp(`\\(b${id}\\)`).test(summary))
     if (cited.length > 0) throw new PlanError(`content[${index}].summary cites ${cited.map(id => `(b${id})`).join(', ')}, which this range replaces: write what is still needed of them instead`)
     const saved = savesOf(idx, entry, index, s, e, config, outputsDir)
     const kept = keptItems(all, recent, idx, s, e, config, saved, dropsOf(all, entry, index, s, e))
-    const finalSummary = [entry.summary.trim(), ...(kept.length > 0 ? [`${KEPT_HEADER}\n${kept.join('\n\n')}`] : [])].join('\n\n')
+    const finalSummary = [...(summary ? [summary] : []), ...(kept.length > 0 ? [`${KEPT_HEADER}\n${kept.join('\n\n')}`] : [])].join('\n\n')
     return { index, entry, s, e, messageCount: countMessages(rows, s, e), finalSummary, consumedBlockIds: [...inside.keys()], saves: saved.map(({ call, path }) => ({ path, text: call.resultText })) }
   })
 }

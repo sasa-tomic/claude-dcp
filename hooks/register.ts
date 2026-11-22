@@ -41,17 +41,17 @@ const INPUT_SCHEMA = {
     topic: { type: 'string', description: 'Three to five word label for the compression' },
     content: {
       type: 'array',
-      description: 'Ranges to replace, each with its two boundary IDs and a summary',
+      description: 'Ranges to replace, each with its two boundary IDs and, unless dropped, a summary',
       items: {
         type: 'object',
         properties: {
           startId: { type: 'string', description: 'First ID of the range: mNNNN or bN' },
           endId: { type: 'string', description: 'Last ID of the range: mNNNN or bN' },
-          summary: { type: 'string', description: 'Text that stands in for everything in the range' },
+          summary: { type: 'string', description: 'Text that stands in for everything in the range; leave it out to drop a dead range' },
           save: { type: 'array', items: { type: 'string' }, description: 'IDs of tool outputs in the range to keep in files instead of dropping' },
           drop: { type: 'array', items: { type: 'string' }, description: 'IDs of user messages in the range to drop; allowed only past the kept-user-message limit' },
         },
-        required: ['startId', 'endId', 'summary'],
+        required: ['startId', 'endId'],
       },
     },
   },
@@ -293,7 +293,7 @@ async function assertStubsUnderMin($: Dollar, config: Config, args: CompressArgs
   if (context.tokens === undefined || context.tokens >= resolveLimit(config.minContextLimit, context.window)) return
   const merging = plans.filter(p => p.consumedBlockIds.length > 0).map(p => `${p.entry.startId}..${p.entry.endId} covers ${p.consumedBlockIds.map(n => `b${n}`).join(', ')}`)
   if (merging.length > 0) throw new PlanError(`Context is ${formatTokens(context.tokens)}, under the ${config.minContextLimit} limit: blocks can be merged only above it, so ranges must not cover them. ${merging.join(', ')}.`)
-  const long = args.content.filter(c => c.summary.length > STUB_LIMIT_CHARS).map(c => `${c.startId}..${c.endId} has ${c.summary.length}`)
+  const long = args.content.filter(c => (c.summary?.length ?? 0) > STUB_LIMIT_CHARS).map(c => `${c.startId}..${c.endId} has ${c.summary!.length}`)
   if (long.length > 0)
     throw new PlanError(`Context is ${formatTokens(context.tokens)}, under the ${config.minContextLimit} limit: summaries must be stubs of about ${STUB_MAX_CHARS} characters, ${STUB_LIMIT_CHARS} at most (what was dropped and why). ${long.join(', ')}.`)
 }

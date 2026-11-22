@@ -54,14 +54,18 @@ describe('compress calls', () => {
     call('done', 'S')
     call('denied', 'S', { isError: true })
     call('stubbed', PRUNED_COMPRESS_SUMMARY)
+    t.call(COMPRESS_TOOL, { topic: 'T', content: [{ startId: 'm0001', endId: 'm0002' }] }, { id: 'dropOnly' })
     t.rows.push({ ...t.rows[0], uuid: 'pending', message: { id: 'p', role: 'assistant', content: [{ type: 'tool_use', id: 'pending', name: COMPRESS_TOOL, input: { content: [{ summary: 'S' }] } }] } })
     expect([...markPruned(indexRows(t.rows), { ...cfg, deduplication: false, purgeErrors: false })]).toEqual(['done'])
   })
 
-  test('replaces each summary of a pruned compress call, keeping its boundaries', () => {
+  test('replaces each summary of a pruned compress call, keeping its boundaries; a range without one stays without', () => {
     const t = new Transcript()
-    t.call(COMPRESS_TOOL, { topic: 'T', content: [{ startId: 'm0001', endId: 'm0002', summary: 'LONG', save: ['m0002'] }] }, { id: 'c' })
-    expect(applyPrunes(t.rows, indexRows(t.rows), new Set(['c']))[0].message.content[0].input).toEqual({ topic: 'T', content: [{ startId: 'm0001', endId: 'm0002', summary: PRUNED_COMPRESS_SUMMARY, save: ['m0002'] }] })
+    t.call(COMPRESS_TOOL, { topic: 'T', content: [{ startId: 'm0001', endId: 'm0002', summary: 'LONG', save: ['m0002'] }, { startId: 'm0003', endId: 'm0004' }] }, { id: 'c' })
+    expect(applyPrunes(t.rows, indexRows(t.rows), new Set(['c']))[0].message.content[0].input).toEqual({
+      topic: 'T',
+      content: [{ startId: 'm0001', endId: 'm0002', summary: PRUNED_COMPRESS_SUMMARY, save: ['m0002'] }, { startId: 'm0003', endId: 'm0004' }],
+    })
   })
 })
 

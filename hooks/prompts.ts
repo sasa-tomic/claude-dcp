@@ -4,7 +4,7 @@ import { ANSWERED_TURNS, COMPRESS_REPLY, KEPT_HEADER, KEPT_USER_LIMIT, RECENT_AI
 export function systemPrompt(tool: string, protectedTools: readonly string[], memory: boolean): string {
   const sections = [
     'Every request re-sends the whole conversation: stale content costs tokens and attention on every step. Manage the context continuously, not as cleanup later.',
-    `${tool} is your only context tool: it replaces ranges of the conversation with your summaries. A call takes effect before your next step if that saves enough, otherwise when the turn ends: the session forks and a <dcp-system-reminder> continues you in the fork.`,
+    `${tool} is your only context tool: it replaces ranges of the conversation with your summaries, or drops them. A call takes effect before your next step if that saves enough, otherwise when the turn ends: the session forks and a <dcp-system-reminder> continues you in the fork.`,
     '<dcp-message-id> tags and <dcp-system-reminder> blocks are injected metadata; never write them. Reminders list the uncompressed ranges with their sizes.',
     'COMPRESS a range once its raw text has served its purpose: settled research, verified work, exhausted exploration. Drop dead ends, failed attempts and superseded reads and output at once.',
     'DO NOT COMPRESS what the next steps need verbatim (files being edited, exact errors, text you will quote) or work in progress.',
@@ -23,7 +23,7 @@ export function systemPrompt(tool: string, protectedTools: readonly string[], me
 export function toolDescription(tool: string): string {
   return `Replace spans of the conversation with summaries. A range runs from startId to endId inclusive; its messages and tool outputs leave the context.
 
-Summary: it must let you continue with the range gone. Keep paths, signatures, decisions with their reasons, constraints, findings and open items. Drop failed attempts, bulky output and back-and-forth. Do not repeat user messages or your recent text messages: the environment keeps them verbatim.
+Summary: it must let you continue with the range gone. Leave summary out to drop a dead range (failed attempts, superseded reads, finished work) when nothing in it is needed again: it costs no output, and only what the environment keeps verbatim stays. Keep paths, signatures, decisions with their reasons, constraints, findings and open items. Drop failed attempts, bulky output and back-and-forth. Do not repeat user messages or your recent text messages: the environment keeps them verbatim.
 
 Boundaries: startId and endId are IDs visible in context, mNNNN for a message and bN for an earlier compressed block (shown under a "[Compressed conversation section]" header). startId must not come after endId. Ranges in one call must not overlap; pass independent ranges as separate entries of one ${tool} call. A range inside a range already queued is skipped; a range covering queued ranges replaces them.
 

@@ -44,7 +44,7 @@ describe('session.start', () => {
     expect(spec.isDeferred).toBe(false)
     expect(spec.description.startsWith('Replace spans of the conversation with summaries.')).toBe(true)
     expect(spec.inputSchema.required).toEqual(['topic', 'content'])
-    expect(spec.inputSchema.properties.content.items.required).toEqual(['startId', 'endId', 'summary'])
+    expect(spec.inputSchema.properties.content.items.required).toEqual(['startId', 'endId'])
   })
 
   test('a headless run (-p, SDK) gets no tool, system prompt, id tag or stop hold-back unless DCP_HEADLESS=1', async ($, on) => {
@@ -373,6 +373,7 @@ describe('compress tool', () => {
     const r = await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'x'.repeat(301) }])
     expect(r.deny).toBe('Context is 49.0k, under the 50000 limit: summaries must be stubs of about 200 characters, 300 at most (what was dropped and why). m0001..m0003 has 301.')
     expect((await compress($, [{ startId: 'm0001', endId: 'm0003', summary: 'x'.repeat(300) }])).result).toContain('Queued')
+    expect((await compress($, [{ startId: 'm0001', endId: 'm0003' }])).result).toContain('Queued')
   })
 
   test('under the min limit, denies a range over a block, whose summary its stub would replace', async ($, on) => {
@@ -1091,11 +1092,11 @@ describe('classic.Stop', () => {
     return w
   }
 
-  test('under the min limit, holds the stop back once with the drop prompt: stub summaries, no paraphrase', async ($, on) => {
+  test('under the min limit, holds the stop back once with the drop prompt: ranges without summaries, no paraphrase', async ($, on) => {
     await toolTurn($, on, 30000)
     const { block } = await stop($)
     expect(block).toContain('DROP')
-    expect(block).toContain('max 200 chars')
+    expect(block).toContain('no summary')
     expect(block).toContain('mcp__dcp__compress')
     expect(block).toContain('- m0001..m0003 ')
     expect(block).toContain(AFTER_CALL)
@@ -1119,7 +1120,8 @@ describe('classic.Stop', () => {
     await toolTurn($, on, 50000)
     const { block } = await stop($)
     expect(block).toContain('context over min')
-    expect(block).not.toContain('max 200 chars')
+    expect(block).toContain('dead stretches without a summary')
+    expect(block).not.toContain('DROP')
   })
 
   test('above the max limit, asks to be very aggressive', async ($, on) => {
@@ -1222,10 +1224,10 @@ describe('ui.render ToolUse', () => {
   test('folds each summary of a compress call to its head and size, keeping topic and ids', async ($, on) => {
     const { seen } = world(on, { rows: () => [] })
     await start($)
-    await render($, TOOL, { topic: 'T', content: [{ startId: 'm0001', endId: 'm0003', summary: 'x'.repeat(500) }, { startId: 'm0004', endId: 'm0005', summary: 'short' }] })
+    await render($, TOOL, { topic: 'T', content: [{ startId: 'm0001', endId: 'm0003', summary: 'x'.repeat(500) }, { startId: 'm0004', endId: 'm0005', summary: 'short' }, { startId: 'm0006', endId: 'm0007' }] })
     expect(seen.rendered[0].input).toEqual({
       topic: 'T',
-      content: [{ startId: 'm0001', endId: 'm0003', summary: `${'x'.repeat(80)}… (500 chars)` }, { startId: 'm0004', endId: 'm0005', summary: 'short' }],
+      content: [{ startId: 'm0001', endId: 'm0003', summary: `${'x'.repeat(80)}… (500 chars)` }, { startId: 'm0004', endId: 'm0005', summary: 'short' }, { startId: 'm0006', endId: 'm0007' }],
     })
   })
 
