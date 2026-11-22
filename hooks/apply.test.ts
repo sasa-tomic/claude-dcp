@@ -71,6 +71,24 @@ describe('applyCompression', () => {
     expect(out.every(r => r.parentUuid === null || uuids.has(r.parentUuid))).toBe(true)
   })
 
+  test('chains the rows it keeps inside the range between the summary and the rows after it, so resume cannot branch off the answer', () => {
+    const t = new Transcript()
+    t.prompt('question', 'm0001') // 0 u1, 1 tag u2
+    t.call('Bash', { command: 'a' }, { ref: 'm0002' }) // 2 use u3, 3 result u4, 4 tag u5
+    t.rows.push({ type: 'attachment', uuid: 'env', parentUuid: 'u5', sessionId: 's1', attachment: { type: 'environment' } }) // 5, as written on a cd
+    t.call('Bash', { command: 'b' }, { ref: 'm0003' }) // 6 use, 7 result, 8 tag
+    t.rows[6].parentUuid = 'env'
+    t.text('the answer') // 9, child of the tag
+    t.rows.push({ type: 'last-prompt', lastPrompt: 'question', leafUuid: 'env', sessionId: 's1' }) // a resume checkpoint on the kept row
+    const idx = indexRows(t.rows)
+    const out = applyCompression(t.rows, idx, [plan(2, idx.units.get('m0003')!.end, 'S')], ctx)
+    const parent = new Map(out.map(r => [r.uuid, r.parentUuid]))
+    const chain = (leaf: string) => { const c: string[] = []; for (let u: string | null = leaf; u; u = parent.get(u) ?? null) c.push(u); return c }
+    const answer = out.find(r => r.type === 'assistant')!.uuid
+    expect(chain(answer)).toEqual([answer, 'env', summaryOf(out).uuid, 'u2', 'u1'])
+    expect(out.filter(r => r.parentUuid === 'env' || r.parentUuid === summaryOf(out).uuid).length).toBe(2) // no sibling branch
+  })
+
   test('removes tool calls with their results and the removed prompts\' tag rows together, leaving no orphan', () => {
     const t = session()
     const out = applyCompression(t.rows, indexRows(t.rows), [plan(2, 6, 'S')], ctx)

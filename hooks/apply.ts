@@ -90,6 +90,7 @@ function compressRows(rows: readonly Row[], idx: Index, plans: readonly Plan[], 
   const ordered = [...plans].sort((a, b) => a.s - b.s)
   const redirect = new Map<string, string | null>()
   const summaryAt = new Map<number, Row>()
+  const firstOf = new Map<Plan, number>()
   const removed = new Set<number>()
 
   ordered.forEach((plan, k) => {
@@ -99,6 +100,7 @@ function compressRows(rows: readonly Row[], idx: Index, plans: readonly Plan[], 
     for (const field of SUMMARY_ROW_FIELDS) if (field in template) summary[field] = template[field]
     summary.message = { role: 'user', content: wrapCompressedSummary(idx.maxBlockId + 1 + k, plan.finalSummary) }
     summaryAt.set(first, summary)
+    firstOf.set(plan, first)
     for (let i = plan.s; i <= plan.e; i++)
       if (isRemovable(rows[i])) {
         removed.add(i)
@@ -112,6 +114,20 @@ function compressRows(rows: readonly Row[], idx: Index, plans: readonly Plan[], 
     redirect.set(rows[i].uuid, rows[i].parentUuid ?? null)
   }
 
+  // A range keeps the rows it cannot remove (an environment attachment on a `cd`) on one line after its summary, and every row pointing at a
+  // removed one continues from the last of them: left on a branch of its own, a kept row is a leaf Claude Code may resume instead of the turn
+  // that followed the range (2026-11-22: a fork resumed without the answer after the range).
+  const relink = new Map<number, string>()
+  ordered.forEach(plan => {
+    const first = firstOf.get(plan)!
+    let tail = summaryAt.get(first)!.uuid
+    for (let i = first; i <= plan.e; i++)
+      if (!removed.has(i) && typeof rows[i].uuid === 'string') {
+        relink.set(i, tail)
+        tail = rows[i].uuid
+      }
+    for (let i = plan.s; i <= plan.e; i++) if (removed.has(i) && redirect.get(rows[i].uuid) === summaryAt.get(first)!.uuid) redirect.set(rows[i].uuid, tail)
+  })
   const resolve = (uuid: string | null): string | null => {
     let current = uuid
     while (current !== null && redirect.has(current)) current = redirect.get(current)!
@@ -122,7 +138,7 @@ function compressRows(rows: readonly Row[], idx: Index, plans: readonly Plan[], 
     const summary = summaryAt.get(i)
     if (summary) out.push({ ...summary, parentUuid: resolve(summary.parentUuid) })
     if (removed.has(i)) return
-    const copy: Row = { ...row, parentUuid: resolve(row.parentUuid ?? null) }
+    const copy: Row = { ...row, parentUuid: relink.get(i) ?? resolve(row.parentUuid ?? null) }
     if (typeof copy.leafUuid === 'string') copy.leafUuid = resolve(copy.leafUuid) // a resume checkpoint; null withdraws one, so it stays
     for (const key of ['sessionId', 'session_id']) if (key in copy) copy[key] = ctx.sessionId
     out.push(copy)
