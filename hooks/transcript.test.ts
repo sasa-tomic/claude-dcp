@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { assertAnswered, assertCurrent, parseTranscript, serializeTranscript } from './transcript'
+import { assertAnswered, assertCurrent, parseTranscript, serializeTranscript, sinceBoundary } from './transcript'
 
 const assistant = (text: string) => ({ type: 'assistant', message: { role: 'assistant', content: [{ type: 'text', text }] } })
 
@@ -12,6 +12,26 @@ describe('transcript text', () => {
 
   test('names the path and line of invalid JSON', () => {
     expect(() => parseTranscript('{"a":1}\nnot json\n', '/t.jsonl')).toThrow('/t.jsonl:2: invalid JSON')
+  })
+})
+
+describe('sinceBoundary', () => {
+  const row = (uuid: string, extra = {}) => ({ uuid, type: 'user', ...extra })
+  const boundary = (uuid: string, preservedMessages?: unknown) => row(uuid, { type: 'system', subtype: 'compact_boundary', compactMetadata: { trigger: 'manual', ...(preservedMessages ? { preservedMessages } : {}) } })
+
+  test('is every row without a compaction, and the rows after the last boundary after one', () => {
+    const rows = [row('a'), boundary('b1'), row('c'), boundary('b2'), row('d')]
+    expect(sinceBoundary(rows.slice(0, 1))).toEqual([row('a')])
+    expect(sinceBoundary(rows)).toEqual([row('d')])
+  })
+
+  test("puts the rows Claude Code's own compaction preserved before its boundary right after its summary row", () => {
+    const rows = [row('a'), row('p1'), row('p2'), boundary('b', { anchorUuid: 's', allUuids: ['p1', 'p2'] }), row('s'), row('later')]
+    expect(sinceBoundary(rows).map(r => r.uuid)).toEqual(['s', 'p1', 'p2', 'later'])
+  })
+
+  test('refuses a boundary naming preserved rows the transcript lacks', () => {
+    expect(() => sinceBoundary([boundary('b', { anchorUuid: 's', allUuids: ['gone'] }), row('s')])).toThrow('the compaction boundary b names preserved rows')
   })
 })
 

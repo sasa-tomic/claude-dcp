@@ -29,8 +29,19 @@ export function utf8Length(text: string): number {
 /** The row a compaction writes before the conversation it leaves; the rows before it are history the next request no longer holds. */
 export const isBoundary = (row: Row) => row.type === 'system' && row.subtype === 'compact_boundary'
 
-/** The rows of the conversation as it stands: those after the last compaction's boundary, all of them when there was none. */
-export const sinceBoundary = (rows: readonly Row[]): Row[] => rows.slice(rows.findLastIndex(isBoundary) + 1)
+/** The rows of the conversation as it stands: those after the last compaction's boundary, all of them when there was none. Claude
+    Code's own compaction keeps the conversation's last rows where they are, before its boundary, and names them in its metadata
+    (verified on 2.1.326): they follow its summary row. */
+export function sinceBoundary(rows: readonly Row[]): Row[] {
+  const at = rows.findLastIndex(isBoundary)
+  const after = rows.slice(at + 1)
+  const preserved = at < 0 ? undefined : rows[at].compactMetadata?.preservedMessages
+  if (preserved === undefined) return after
+  const kept: Row[] = rows.slice(0, at).filter(row => preserved.allUuids.includes(row.uuid))
+  const anchor = after.findIndex(row => row.uuid === preserved.anchorUuid)
+  if (kept.length !== preserved.allUuids.length || anchor < 0) throw new Error(`the compaction boundary ${rows[at].uuid} names preserved rows or a summary row the transcript does not hold`)
+  return [...after.slice(0, anchor + 1), ...kept, ...after.slice(anchor + 1)]
+}
 
 /** Throws unless the transcript already holds the turn's final answer, since the file is written asynchronously. */
 export function assertCurrent(rows: readonly Row[], answer: string, path: string): void {

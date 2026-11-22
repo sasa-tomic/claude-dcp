@@ -570,6 +570,26 @@ describe('turn.complete', () => {
     expect(seen.writes[sessionFile(ID, 'queue')]).toBe('[]')
   })
 
+  test("leaves out the rows Claude Code hands no compaction (a Stop hook's feedback), dropping those in a range", async ($, on) => {
+    const t = conversation()
+    t.rows.push({ ...t.rows[0], uuid: 'u100', parentUuid: t.rows.at(-1)!.uuid, isMeta: true, message: { role: 'user', content: 'Stop hook feedback:\nEnd of turn.' } })
+    t.text('fine')
+    const { seen } = await queued($, on, () => t.rows, {})
+    await complete($, 'fine')
+    expect(seen.compactions).toHaveLength(1)
+    expect(seen.compactions[0].map((m: any) => m.handle)).not.toContain('u100')
+  })
+
+  test('a failing compaction is skipped, so Claude Code does not summarize the conversation in its place, and the failure is reported', async ($, on) => {
+    const t = conversation()
+    const { seen } = await queued($, on, () => t.rows)
+    t.rows.splice(4, 1) // the tag of m0002 gone: the queued range no longer matches the transcript
+    await complete($)
+    expect(seen.compactions).toEqual([])
+    expect(seen.toasts[0]).toMatch(/^dcp: /)
+    expect(seen.writes[LOG]).toContain('compaction skipped: dcp: ')
+  })
+
   const bigConversation = () => {
     const t = new Transcript()
     t.prompt('goal', 'm0001')

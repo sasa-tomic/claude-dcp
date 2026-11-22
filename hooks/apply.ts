@@ -10,7 +10,9 @@ export function wrapCompressedSummary(blockId: number, summary: string): string 
   return body.length === 0 ? `${COMPRESSED_BLOCK_HEADER}\n${footer}` : `${COMPRESSED_BLOCK_HEADER}\n${body}\n\n${footer}`
 }
 
-export const isMessage = (row: Row) => row.type === 'user' || row.type === 'assistant'
+/** A row Claude Code hands a compaction as a message (verified on 2.1.326): not a meta row (a Stop hook's feedback) nor a row shown only
+    in the transcript (a summary of Claude Code's own compaction), which it hands over as neither. */
+export const isMessage = (row: Row) => (row.type === 'user' || row.type === 'assistant') && row.isMeta !== true && row.isVisibleInTranscriptOnly !== true
 
 /** What the compaction makes of the transcript's message rows, by row: absent, the message stays as Claude Code has it, with the rows
     after it that it owns (attachments); else the messages built in its place, none to drop it. `rows` is the transcript as it would read

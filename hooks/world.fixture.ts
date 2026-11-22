@@ -2,7 +2,6 @@ import { expect, mock, test as runTest } from 'claude-code/testing'
 import type { TestRest } from 'claude-code/testing'
 import type { On, SessionMessage } from 'claude-code'
 
-import { isMessage } from './apply'
 import { assistantText } from './model'
 import type { Row } from './rows'
 import { Transcript } from './rows.fixture'
@@ -53,6 +52,9 @@ export const sessionFile = (id: string, kind: 'queue' | 'stats') => `${HOME}/.cl
 /** `rows`: the transcript as the session writes it before any compaction; `appended`: what it writes after the first one. */
 export type World = { tokens?: number; appended?: unknown[]; rows: () => unknown[]; exists?: boolean; texts?: Record<string, string>; session?: { id: string }; readExit?: number; writeExit?: number; failing?: string; env?: Record<string, string>; saved?: boolean; folder?: string; memory?: boolean; hookEnv?: Record<string, string>; skipCompaction?: string }
 
+/** Whether Claude Code hands a session.compact hook the row as a message (2.1.326): not a meta row nor one shown only in the transcript. */
+const handed = (row: Row) => (row.type === 'user' || row.type === 'assistant') && row.isMeta !== true && row.isVisibleInTranscriptOnly !== true
+
 /** The message the engine hands a session.compact hook for a transcript row. */
 const asMessage = (row: Row): SessionMessage => ({ role: row.type, text: row.type === 'assistant' ? assistantText(row) : typeof row.message.content === 'string' ? row.message.content : '', toolUses: [], handle: row.uuid })
 
@@ -73,7 +75,7 @@ function compacted(rows: readonly Row[], out: readonly SessionMessage[], epoch: 
       continue
     }
     let end = at + 1
-    while (end < rows.length && !isMessage(rows[end])) end++
+    while (end < rows.length && !handed(rows[end])) end++
     for (const row of rows.slice(at, end)) {
       const result = row.type === 'user' && Array.isArray(row.message.content) && row.message.content.some((b: Row) => b.type === 'tool_result')
       written.push({ ...row, uuid: fresh(row.uuid), parentUuid: result ? row.parentUuid : written.at(-1)!.uuid })
@@ -95,7 +97,7 @@ export function world(on: On, w: World) {
   // Claude Code's compaction: the messages it hands over, and what it writes for the answer, with both its mistakes
   const handOver = () => {
     if (w.skipCompaction !== undefined) return JSON.stringify({ skip: w.skipCompaction })
-    return JSON.stringify(sinceBoundary(parseTranscript(transcript(), SRC)).filter(isMessage).map(asMessage))
+    return JSON.stringify(sinceBoundary(parseTranscript(transcript(), SRC)).filter(handed).map(asMessage))
   }
   const write = (text: string) => {
     const result = JSON.parse(text)

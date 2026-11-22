@@ -659,7 +659,13 @@ export const register: Register = (on, options) => {
       if (!('skip' in result && result.skip !== undefined)) await reported($, async () => writeQueue($, await $.session.id(), []))
       return result
     }
-    return reported($, () => answerCompaction($, config, state, e.messages))
+    // a hook that throws is skipped, and Claude Code then summarizes the whole conversation with the model: a failure skips instead
+    try {
+      return await answerCompaction($, config, state, e.messages)
+    } catch (err) {
+      await report($, err)
+      return { skip: `dcp: ${err instanceof Error ? err.message : String(err)}` }
+    }
   })
 
   on('command.run', { command: 'dcp-prune' }, async ($, e) =>
