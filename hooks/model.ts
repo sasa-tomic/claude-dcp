@@ -1,4 +1,4 @@
-import { loneRef, trailingRef } from './ids'
+import { blockRef, loneRef, trailingRef } from './ids'
 import type { Row } from './rows'
 
 export const COMPRESSED_BLOCK_HEADER = '[Compressed conversation section]'
@@ -33,7 +33,14 @@ export type Index = {
   currentTurn: number
   maxMessageRef: number
   maxBlockId: number
+  /** Block rows whose id an earlier block holds (a compaction before 2026-11-23 numbered them again), by the fresh id each is indexed under
+      and gets in its text at the next compaction. */
+  renumbered: Map<number, number>
 }
+
+const BLOCK_TAG = /<dcp-message-id>(b[1-9]\d*)<\/dcp-message-id>/g
+/** A block's id: its last block tag, which ends its text, or which a compaction before 2026-11-23 followed with attachment text. */
+const blockRefOf = (text: string): string | null => (text.startsWith(COMPRESSED_BLOCK_HEADER) ? ([...text.matchAll(BLOCK_TAG)].at(-1)?.[1] ?? null) : null)
 
 /** The text of a prompt row; a companion row Claude Code adds to a tool result (an image's size, a skill's body) is not one. */
 export const promptText = (row: Row): string | null => {
@@ -111,16 +118,19 @@ export function indexRows(rows: readonly Row[]): Index {
     if (built) claim(built.ref, built.unit)
     built = null
   }
+  const repeated: number[] = []
   rows.forEach((row, i) => {
     if (row.type === 'user' || row.type === 'assistant') claimBuilt()
     const text = promptText(row)
     if (text !== null) {
-      const ref = trailingRef(text)
-      if (ref?.startsWith('b') && text.startsWith(COMPRESSED_BLOCK_HEADER)) {
-        claim(ref, { start: i, end: i })
-        blocks.set(Number(ref.slice(1)), { row: i, text })
+      const block = blockRefOf(text)
+      if (block !== null) {
+        if (units.has(block)) return void repeated.push(i)
+        claim(block, { start: i, end: i })
+        blocks.set(Number(block.slice(1)), { row: i, text })
         return
       }
+      const ref = trailingRef(text)
       open = i
       if (ref?.startsWith('m')) built = { ref, unit: { start: i, end: i } }
       return
@@ -151,6 +161,12 @@ export function indexRows(rows: readonly Row[]): Index {
   // a user message a block keeps holds its id, so ids go on above it
   const keptRefs = [...blocks.values()].flatMap(b => [...b.text.matchAll(KEPT_USER_HEAD)].map(m => m[1]))
   const refNumbers = [...units.keys(), ...keptRefs].filter(r => r.startsWith('m')).map(r => Number(r.slice(1)))
+  const highest = Math.max(0, ...blocks.keys())
+  const renumbered = new Map(repeated.map((row, k) => [row, highest + k + 1]))
+  for (const [row, id] of renumbered) {
+    claim(blockRef(id), { start: row, end: row })
+    blocks.set(id, { row, text: promptText(rows[row])! })
+  }
   return {
     units,
     blocks,
@@ -158,5 +174,6 @@ export function indexRows(rows: readonly Row[]): Index {
     currentTurn: seenAssistant.size,
     maxMessageRef: Math.max(0, ...refNumbers),
     maxBlockId: Math.max(0, ...blocks.keys()),
+    renumbered,
   }
 }

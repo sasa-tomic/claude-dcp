@@ -104,11 +104,9 @@ export function planCompaction(rows: readonly Row[], edited: readonly Row[], pla
     const note = tag === null ? (edited[i].rendered ?? []).map((r: Row) => String(r.content ?? '')).join('') : ''
     if (tag === null && note === '') return
     if (tail === null) throw new Error(`row ${i} (${row.attachment?.type}) follows message row ${m}, which the compaction replaces, and no message carries it: ${(tag ?? note).slice(0, 200)}`)
-    // after an answer (no tool use to pair with a result) a message of its own carries it
-    if (tail.message.role === 'assistant') {
-      if (tail.message.toolUses.length > 0) throw new Error(`row ${i} (${row.attachment?.type}) sits between tool calls and their results: ${(tag ?? note).slice(0, 200)}`)
-      append(m, { role: 'user', text: '', toolUses: [] })
-    }
+    // after an answer (no tool use to pair with a result) or a block, whose id must end its text, a message of its own carries it
+    if (tail.message.role === 'assistant' && tail.message.toolUses.length > 0) throw new Error(`row ${i} (${row.attachment?.type}) sits between tool calls and their results: ${(tag ?? note).slice(0, 200)}`)
+    if (tail.message.role === 'assistant' || tail.message.text.startsWith(COMPRESSED_BLOCK_HEADER)) append(m, { role: 'user', text: '', toolUses: [] })
     if (tag !== null) tail!.ids.push(tagLine(tag).trim())
     else tail!.notes.push(note)
   })
@@ -139,7 +137,14 @@ export function compactionMessages(messages: readonly SessionMessage[], rows: re
     pending.delete(i)
     return fates.get(i)!
   })
-  if (pending.size > 0) throw new Error(`the compaction's messages lack transcript rows ${[...pending].join(', ')}, which it was to replace`)
+  if (pending.size > 0) {
+    const handed = messages.map(m => at.get(m.handle)!)
+    const near = (row: number) => {
+      const k = handed.findIndex(i => i > row)
+      return handed.slice(Math.max(0, (k < 0 ? handed.length : k) - 2), k < 0 ? handed.length : k + 2).map(i => `${i} ${rows[i].type} ${rows[i].uuid}`).join(', ')
+    }
+    throw new Error(`the compaction's messages lack transcript rows ${[...pending].map(i => `${i} (${rows[i].type} ${rows[i].uuid}; handed around it: ${near(i)})`).join(', ')}, which it was to replace`)
+  }
   return out
 }
 

@@ -64,6 +64,16 @@ describe('planCompaction', () => {
     expect(planCompaction(all, edited, [], 1).fates.get(5)![0].text).toBe(`line 3: error\n${tag('m0003')}`)
   })
 
+  test('carries what an attachment after a range said in a message of its own, so the block still ends with its id', () => {
+    const { rows } = session()
+    const note = { type: 'attachment', uuid: 'd', attachment: { type: 'diagnostics' }, rendered: [{ content: 'line 3: error' }] }
+    const all = [...rows.slice(0, 7), note, ...rows.slice(7)]
+    const c = planCompaction(all, all, [plan(2, 6, 'S')], 4)
+    expect(c.fates.get(2)).toEqual([{ role: 'user', text: wrapBlock(4, 'S'), toolUses: [] }])
+    expect(c.fates.get(5)).toEqual([{ role: 'user', text: 'line 3: error', toolUses: [] }])
+    expect(indexRows(c.rows).blocks.has(4)).toBe(true)
+  })
+
   test('carries none of the session context Claude Code attaches anew after a compaction', () => {
     const { rows } = session()
     const context = [
@@ -140,7 +150,7 @@ describe('compactionMessages', () => {
   test('refuses a list cut at its start, a message it does not know and a planned message missing from it', () => {
     expect(() => compactionMessages(messages.slice(1), rows, compaction)).toThrow("start at u003, not at the transcript's first message u001")
     expect(() => compactionMessages([...messages, { ...messages[0], handle: 'zz' }], rows, compaction)).toThrow('message zz is not in the transcript')
-    expect(() => compactionMessages([messages[0], messages[2]], rows, compaction)).toThrow('lack transcript rows 2')
+    expect(() => compactionMessages([messages[0], messages[2]], rows, compaction)).toThrow(/lack transcript rows 2 \(user u00\d; handed around it: /)
   })
 })
 

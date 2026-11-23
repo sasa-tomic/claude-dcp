@@ -111,6 +111,19 @@ describe('indexRows', () => {
     expect(idx.maxMessageRef).toBe(3)
   })
 
+  test('reads a block id that context follows, and indexes a block repeating an earlier id under the next free one', () => {
+    const t = new Transcript()
+    t.block(2, 'a') // 0
+    t.rows[0].message.content += '\n<system-reminder>\nnote\n</system-reminder>'
+    t.block(2, 'b') // 1
+    t.block(1, 'c') // 2
+    const idx = indexRows(t.rows)
+    expect(idx.units.get('b2')).toEqual({ start: 0, end: 0 })
+    expect(idx.units.get('b3')).toEqual({ start: 1, end: 1 })
+    expect(idx.units.get('b1')).toEqual({ start: 2, end: 2 })
+    expect(idx.maxBlockId).toBe(3)
+  })
+
   test('fails loudly on a duplicated tag', () => {
     const t = new Transcript()
     t.prompt('a', 'm0001')

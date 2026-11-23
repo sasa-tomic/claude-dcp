@@ -1,6 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 
 import { indexRows } from './model'
+import { wrapBlock } from './apply'
 import { Transcript } from './rows.fixture'
 import { PRUNED_STOP_FEEDBACK, staleReminders, PRUNED_TOOL_ERROR_INPUT, PRUNED_TOOL_OUTPUT, PRUNED_QUESTION_INPUT, applyPrunes, markPruned } from './strategies'
 import { COMPRESS_TOOL, promptText } from './model'
@@ -73,8 +74,21 @@ describe('stale reminders', () => {
     t.block(1, 'kept\n<system-reminder>\nCLAUDE.md body\n</system-reminder>\nmore') // 0 block, 1 tag
     t.block(2, 'clean') // 2, 3
     const out = applyPrunes(t.rows, indexRows(t.rows), new Set())
-    expect(promptText(out[0])).toBe(promptText(t.rows[0])!.replace('<system-reminder>\nCLAUDE.md body\n</system-reminder>\n', ''))
+    expect(promptText(out[0])).toBe(wrapBlock(1, 'kept\nmore'))
     expect(out[2]).toBe(t.rows[2])
+  })
+
+  test('moves a block id that context followed back to the end, and gives a block repeating an earlier id the next free one', () => {
+    const t = new Transcript()
+    t.block(1, 'first') // 0
+    t.block(3, 'third') // 1
+    t.rows[1].message.content += '\n<system-reminder>\nnote\n</system-reminder>'
+    t.block(3, 'again') // 2
+    const idx = indexRows(t.rows)
+    expect([...idx.blocks.keys()]).toEqual([1, 3, 4])
+    expect(idx.units.get('b4')).toEqual({ start: 2, end: 2 })
+    const out = applyPrunes(t.rows, idx, new Set())
+    expect(out.map(promptText)).toEqual([promptText(t.rows[0]), wrapBlock(3, 'third'), wrapBlock(4, 'again')])
   })
 
   test("strips this plugin's nudges to their id and stubs its end-of-turn prompts; other hook context and feedback stay", () => {

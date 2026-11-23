@@ -1,4 +1,5 @@
-import { COMPRESSED_BLOCK_HEADER, COMPRESS_TOOL, type Index, type ToolCall, promptText } from './model'
+import { blockRef, tagLine, trailingRef } from './ids'
+import { COMPRESS_TOOL, type Index, type ToolCall, promptText } from './model'
 import { isProtected } from './protected'
 import type { Row } from './rows'
 
@@ -13,7 +14,14 @@ const isStopFeedback = (row: Row) => row.type === 'user' && row.isMeta === true 
 
 // what a compressed block's message carried of Claude Code's own context (instructions, hook context, environment notes): sent anew after every compaction
 const SYSTEM_REMINDER = /<system-reminder>[\s\S]*?<\/system-reminder>\n*/g
-const isLadenBlock = (row: Row) => promptText(row)?.startsWith(COMPRESSED_BLOCK_HEADER) === true && promptText(row)!.includes('<system-reminder>')
+const BLOCK_TAG = /\n*<dcp-message-id>b[1-9]\d*<\/dcp-message-id>\n*/g
+/** A block's text as a compaction writes it, or null when it is so: without the context it carried and ending with its id, `id`
+    (compactions before 2026-11-23 appended context after the id, or numbered a block again). */
+function blockFixed(text: string, id: number): string | null {
+  if (!text.includes('<system-reminder>') && trailingRef(text) === blockRef(id)) return null
+  const last = [...text.matchAll(BLOCK_TAG)].at(-1)!
+  return `${(text.slice(0, last.index) + text.slice(last.index! + last[0].length)).replace(SYSTEM_REMINDER, '').trimEnd()}\n\n${tagLine(blockRef(id))}`
+}
 
 /** This plugin's nudges and end-of-turn prompts: each is rebuilt from the current state when due, so any in the transcript has been answered. */
 export const staleReminders = (rows: readonly Row[]): number[] => rows.flatMap((row, i) => (isNudge(row) || isStopFeedback(row) ? [i] : []))
@@ -56,9 +64,12 @@ export function applyPrunes(rows: readonly Row[], idx: Index, pruned: ReadonlySe
     for (const row of [call.useRow, call.resultRow]) if (row !== undefined) byRow.set(row, [...(byRow.get(row) ?? []), call])
   }
   const reminders = new Set(staleReminders(rows))
+  const blockAt = new Map([...idx.blocks].map(([id, block]) => [block.row, id]))
   return rows.map((row, i) => {
     if (reminders.has(i)) return stripReminder(row)
-    if (isLadenBlock(row)) return { ...row, message: { ...row.message, content: promptText(row)!.replace(SYSTEM_REMINDER, '') } }
+    const block = blockAt.get(i)
+    const fixed = block === undefined ? null : blockFixed(promptText(row)!, block)
+    if (fixed !== null) return { ...row, message: { ...row.message, content: fixed } }
     const calls = byRow.get(i)
     if (!calls) return row
     const copy: Row = structuredClone(row)
