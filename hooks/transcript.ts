@@ -29,12 +29,26 @@ export function utf8Length(text: string): number {
 /** The row a compaction writes before the conversation it leaves; the rows before it are history the next request no longer holds. */
 export const isBoundary = (row: Row) => row.type === 'system' && row.subtype === 'compact_boundary'
 
+const isPrompt = (row: Row) => row.type === 'user' && !(Array.isArray(row.message?.content) && row.message.content.some((b: Row) => b.type === 'tool_result'))
+
+/** `view` without the prompts the user interrupted and sent again, and the rows hanging off them: a prompt a later prompt with the same
+    parent replaced (verified on 2.1.326), which Claude Code no longer hands a compaction. Siblings of other kinds (parallel tool calls
+    and their results) stay. */
+function withoutAbandoned(view: readonly Row[]): Row[] {
+  const promptsOf = new Map<string, Row[]>()
+  for (const row of view) if (isPrompt(row) && row.parentUuid != null) promptsOf.set(row.parentUuid, [...(promptsOf.get(row.parentUuid) ?? []), row])
+  const dropped = new Set([...promptsOf.values()].flatMap(prompts => prompts.slice(0, -1).map(row => row.uuid)))
+  if (dropped.size === 0) return [...view]
+  for (const row of view) if (row.parentUuid != null && dropped.has(row.parentUuid)) dropped.add(row.uuid)
+  return view.filter(row => !dropped.has(row.uuid))
+}
+
 /** The rows of the conversation as it stands: those after the last compaction's boundary, all of them when there was none. Claude
     Code's own compaction keeps the conversation's last rows where they are, before its boundary, and names them in its metadata
     (verified on 2.1.326): they follow its summary row. */
 export function sinceBoundary(rows: readonly Row[]): Row[] {
   const at = rows.findLastIndex(isBoundary)
-  const after = rows.slice(at + 1)
+  const after = withoutAbandoned(rows.slice(at + 1))
   const preserved = at < 0 ? undefined : rows[at].compactMetadata?.preservedMessages
   if (preserved === undefined) return after
   const kept: Row[] = rows.slice(0, at).filter(row => preserved.allUuids.includes(row.uuid))

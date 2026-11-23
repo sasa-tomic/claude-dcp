@@ -25,6 +25,22 @@ describe('sinceBoundary', () => {
     expect(sinceBoundary(rows)).toEqual([row('d')])
   })
 
+  test('leaves out a prompt the user interrupted and sent again, with the rows hanging off it; parallel tool rows stay', () => {
+    const rows = [
+      row('a', { parentUuid: null }),
+      row('r', { parentUuid: 'a', message: { content: '[Request interrupted by user]' } }),
+      row('old', { parentUuid: 'r' }),
+      row('tag', { type: 'attachment', parentUuid: 'old' }),
+      row('new', { parentUuid: 'r' }),
+      row('use1', { type: 'assistant', parentUuid: 'new' }),
+      row('use2', { type: 'assistant', parentUuid: 'use1' }),
+      row('res1', { parentUuid: 'use1', message: { content: [{ type: 'tool_result', tool_use_id: 't1' }] } }),
+      row('res2', { parentUuid: 'use1', message: { content: [{ type: 'tool_result', tool_use_id: 't2' }] } }),
+      { type: 'api-request' },
+    ]
+    expect(sinceBoundary(rows).map(r => r.uuid)).toEqual(['a', 'r', 'new', 'use1', 'use2', 'res1', 'res2', undefined])
+  })
+
   test("puts the rows Claude Code's own compaction preserved before its boundary right after its summary row", () => {
     const rows = [row('a'), row('p1'), row('p2'), boundary('b', { anchorUuid: 's', allUuids: ['p1', 'p2'] }), row('s'), row('later')]
     expect(sinceBoundary(rows).map(r => r.uuid)).toEqual(['s', 'p1', 'p2', 'later'])
