@@ -441,6 +441,22 @@ describe('mid-turn apply', () => {
     expect(seen.compactions).toHaveLength(1)
   })
 
+  test('a queue the conversation no longer matches goes, saying why, instead of refusing every later turn end', async ($, on) => {
+    const t = withCall()
+    let lost = false
+    const { seen } = world(on, { tokens: 100, rows: () => (lost ? t.rows.filter(r => !JSON.stringify(r).includes('m0003')) : t.rows) })
+    await start($)
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
+    lost = true
+    t.text('all done')
+    await complete($)
+    expect(seen.toasts.join('\n')).toContain('the queued compressions no longer match the conversation, so they were dropped; compress again: ')
+    lost = false
+    t.text('next answer')
+    await complete($)
+    expect(seen.compactions).toHaveLength(0)
+  })
+
   test('sends the request as usual when the compaction would not pay for its cache rewrite', async ($, on) => {
     const t = withCall()
     t.text('x'.repeat(20000))

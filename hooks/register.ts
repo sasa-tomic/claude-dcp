@@ -333,10 +333,21 @@ const sized = (chars: number, scale: number | undefined) => (scale === undefined
 /** `removed` and `rewritten` are characters; `scale` is undefined while the conversation has no rate to turn them into tokens. */
 type Draft = { idx: Index; plans: Plan[]; pruned: Set<string>; compaction: Compaction; scale: number | undefined; removed: number; rewritten: number }
 
-/** The compaction of the queue and the strategies, with what it removes and what it makes the cache rewrite: everything from its first change on. */
-function draftCompaction(rows: readonly Row[], path: string, queued: readonly Queued[], config: Config): Draft {
+/** The compaction of the session's queue and the strategies, with what it removes and what it makes the cache rewrite: everything from
+    its first change on. A queue that no longer plans (the conversation changed under it since it was queued) would be refused at every
+    turn end, so it goes, and the error says so. */
+async function draftCompaction($: Dollar, rows: readonly Row[], path: string, config: Config): Promise<Draft> {
   const idx = indexRows(rows)
-  const plans = planCompression(rows, idx, { content: queued.map(q => q.entry) }, config, outputsDir(path))
+  const id = await $.session.id()
+  const queued = await readQueue($, id)
+  let plans: Plan[]
+  try {
+    plans = planCompression(rows, idx, { content: queued.map(q => q.entry) }, config, outputsDir(path))
+  } catch (err) {
+    if (!(err instanceof PlanError)) throw err
+    await writeQueue($, id, [])
+    throw new Error(`the queued compressions no longer match the conversation, so they were dropped; compress again: ${err.message}`)
+  }
   const pruned = markPruned(idx, config)
   const compaction = planCompaction(rows, applyPrunes(rows, idx, pruned), plans, idx.maxBlockId + 1)
   const out = compaction.rows
@@ -368,7 +379,7 @@ async function answerCompaction($: Dollar, config: Config, state: State, message
     if (missing.length > 0) throw new LagError(`${path} does not yet hold ${missing.length} of the messages the compaction runs over (${missing[0].handle}…); it lags the session`)
     return { rows, path }
   })
-  const draft = draftCompaction(rows, path, await readQueue($, await $.session.id()), config)
+  const draft = await draftCompaction($, rows, path, config)
   if (!forced && !(await compactionPays($, config, draft))) return { skip: 'dcp: the queued compression does not pay for its cache rewrite yet' }
   const out = compactionMessages(messages, rows, draft.compaction)
   const saves = draft.plans.flatMap(p => p.saves)
@@ -449,7 +460,7 @@ async function repairTranscript($: Dollar, path: string, size: number, messages:
     Judged on the transcript as it stands, which may lag the latest tool results; they weigh little against the ranges. */
 async function stopForCompaction($: Dollar, config: Config): Promise<boolean> {
   const { rows, path } = await loadTranscript($)
-  return compactionPays($, config, draftCompaction(rows, path, await readQueue($, await $.session.id()), config))
+  return compactionPays($, config, await draftCompaction($, rows, path, config))
 }
 
 /** The usage of the first request the model answered after a compaction: the first one beyond the rows the compaction wrote. */
