@@ -53,8 +53,8 @@ export const sessionFile = (id: string, kind: 'queue' | 'stats') => `${HOME}/.cl
 export const RATE = 2000
 const weighed = (rows: Row[], rate = RATE): Row[] => rows.map(r => (r.message?.usage && r.message.usage.output_tokens !== 0 && /^u\d{3}$/.test(r.uuid) ? { ...r, message: { ...r.message, usage: Object.fromEntries(Object.entries(r.message.usage).map(([k, v]) => [k, (v as number) * rate])) } } : r))
 
-/** `rows`: the transcript as the session writes it before any compaction; `appended`: what it writes after the first one; `compacting`: runs before a compaction is written. */
-export type World = { tokens?: number; appended?: unknown[]; rows: () => unknown[]; exists?: boolean; texts?: Record<string, string>; session?: { id: string }; readExit?: number; writeExit?: number; failing?: string; env?: Record<string, string>; saved?: boolean; folder?: string; memory?: boolean; hookEnv?: Record<string, string>; skipCompaction?: string | (() => Promise<string>); held?: string; rate?: number; compacting?: () => Promise<void> }
+/** `rows`: the transcript as the session writes it before any compaction; `appended`: what it writes after the first one; `compacting`: runs before a compaction is written.; `submitted`: settles when a submitted prompt enters. */
+export type World = { tokens?: number; appended?: unknown[]; rows: () => unknown[]; exists?: boolean; texts?: Record<string, string>; session?: { id: string }; readExit?: number; writeExit?: number; failing?: string; env?: Record<string, string>; saved?: boolean; folder?: string; memory?: boolean; hookEnv?: Record<string, string>; skipCompaction?: string | (() => Promise<string>); held?: string; rate?: number; compacting?: () => Promise<void>; submitted?: Promise<void> }
 
 /** Whether Claude Code hands a session.compact hook the row as a message (2.1.355): not a meta row nor one shown only in the transcript, save a summary. */
 const handed = (row: Row) => (row.type === 'user' || row.type === 'assistant') && row.isMeta !== true && (row.isVisibleInTranscriptOnly !== true || row.isCompactSummary === true)
@@ -132,10 +132,11 @@ export function world(on: On, w: World) {
     return { turnId: e.turnId, index: e.index, answer: 'model answer', toolUses: [], stopReason: 'end_turn' as const, usage: null }
   })
   on('prompt.compose', () => ({ sections: [{ id: 'base', text: 'BASE', scope: 'shared' }, ...(w.memory ? [{ id: 'memory', text: 'MEMORY', scope: 'session' as const }] : [])] }))
-  on('prompt.submit', (_$, e) => {
+  on('prompt.submit', async (_$, e) => {
     if (w.failing === 'prompt.submit') throw new Error('refused')
     seen.prompts.push(e.text)
     seen.origins.push(e.origin)
+    await w.submitted
     if (w.failing === 'prompt dropped') return { drop: 'not now' }
     return { text: e.text, context: e.context }
   })

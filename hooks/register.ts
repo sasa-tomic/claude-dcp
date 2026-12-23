@@ -32,6 +32,8 @@ const READ_ATTEMPTS = 10
 const READ_INTERVAL_MS = 500
 /** The host refuses a prompt submitted from inside a command hook, which holds the turn the prompt would wait for. */
 const SUBMIT_DELAY_MS = 1000
+/** Time for the turn events a `turn.complete` hook held back to come in once it has returned. */
+const HELD_EVENTS_MS = 200
 /** Where compress calls save tool outputs: beside the transcripts, outside any session folder. */
 const OUTPUTS = 'dcp-outputs'
 /** The most bytes one read or one write of the transcript moves: `$.fs.read` and `$.process.run`'s stdin copy at most 4 MiB. */
@@ -389,15 +391,16 @@ async function settleTurn($: Dollar, config: Config, state: State, turn: Turn, e
       // a reminder at the next result would have the model compress, and dcp stop the turn, before every request
       state.turn.sinceNudge = 0
       throw err
-    } finally {
-      await reported($, () => continueWork($, state))
     }
   }
 }
 
-/** Continues the work of a turn dcp stopped, whatever became of its compaction. Where another turn runs by now, its end does. */
-async function continueWork($: Dollar, state: State) {
-  if (!state.unfinished || state.turn.running) return
+/** Continues the work of a turn dcp stopped, whatever became of its compaction. Where another turn runs or ended by now, its end does.
+    No hook may wait for this: the prompt enters once the session is idle, and Claude Code holds the events of the turns that run until
+    then back while a `turn.complete` hook waits, so dcp would not see them start. The wait lets the events held back so far in. */
+async function continueWork($: Dollar, state: State, settling: Promise<unknown>) {
+  await $.clock.sleep(HELD_EVENTS_MS)
+  if (!state.unfinished || state.turn.running || state.settling !== settling) return
   state.unfinished = false
   await submitOwn($, CONTINUE_PROMPT)
 }
@@ -894,7 +897,10 @@ export const register: Register = (on, options) => {
     const result = await next(e)
     if (!isMain || (next.signal.aborted && !turn.stopped)) return result
     const settled = state.settling.then(() => settleTurn($, config, state, turn, e))
-    state.settling = settled.catch(() => undefined)
+    const settling = settled.catch(() => undefined)
+    state.settling = settling
+    // what fails in it is reported there; nothing waits for it
+    void settling.then(() => reported($, () => continueWork($, state, settling))).catch(() => undefined)
     await settled
 
     return result

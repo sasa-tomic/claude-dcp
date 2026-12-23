@@ -433,7 +433,7 @@ describe('mid-turn apply', () => {
   const stop = ($: any) => $.session.stop({ isTurnRunning: true, source: 'user', via: 'terminal' })
 
   test('the request after a compress call stops the turn; its end compacts and continues the work with a prompt', async ($, on) => {
-    const { seen } = world(on, { tokens: 100, rows: () => withCall().rows })
+    const { clock, seen } = world(on, { tokens: 100, rows: () => withCall().rows })
     await start($)
     await compress($, [{ startId: 'm0001', endId: 'm0003' }])
     expect(await step($)).toMatchObject({ answer: '', toolUses: [], stopReason: null })
@@ -442,6 +442,7 @@ describe('mid-turn apply', () => {
     expect(seen.compactions).toEqual([]) // the transcript holds the turn's last results only once it ended
     await aborted($)
     expect(seen.compactions).toHaveLength(1)
+    await clock.advance(1000)
     expect(seen.prompts).toEqual([CONTINUE_PROMPT])
     expect(seen.toasts).toEqual([])
     expect(seen.origins).toEqual([expect.objectContaining({ asUser: true })])
@@ -478,13 +479,14 @@ describe('mid-turn apply', () => {
     await clock.advance(500)
     await ending
     expect(seen.compactions).toHaveLength(1)
+    await clock.advance(1000)
     expect(seen.prompts).toEqual(['and this too', CONTINUE_PROMPT])
   })
 
   test('a turn the user interrupts while dcp decides whether to stop it stays interrupted', async ($, on) => {
     const t = withCall()
     let reading: (() => Promise<unknown>) | undefined
-    const { seen } = world(on, {
+    const { clock, seen } = world(on, {
       tokens: 100,
       rows: () => {
         const interrupt = reading
@@ -502,6 +504,7 @@ describe('mid-turn apply', () => {
     expect(seen.aborts).toEqual([])
     t.text('all done') // the next turn's answer
     await complete($)
+    await clock.advance(1000)
     expect(seen.prompts).toEqual([])
   })
 
@@ -520,6 +523,7 @@ describe('mid-turn apply', () => {
     await clock.advance(500)
     await Promise.all([ending, next])
     expect(seen.compactions).toHaveLength(1)
+    await clock.advance(1000)
     expect(seen.prompts).toEqual([CONTINUE_PROMPT])
     expect(seen.toasts).toEqual([])
   })
@@ -534,12 +538,13 @@ describe('mid-turn apply', () => {
     await ending
     expect(seen.toasts.join('\n')).toContain('does not yet hold the results of')
     expect(seen.compactions).toEqual([])
+    await clock.advance(1000)
     expect(seen.prompts).toEqual([CONTINUE_PROMPT])
   })
 
   test('compacts and continues the work when the statistics of the turn cannot be recorded', async ($, on) => {
     const texts = { [sessionFile(ID, 'stats')]: JSON.stringify(emptyStats()) }
-    const { seen, texts: files } = world(on, { tokens: 100, rows: () => withCall().rows, texts })
+    const { clock, seen, texts: files } = world(on, { tokens: 100, rows: () => withCall().rows, texts })
     await start($)
     await compress($, [{ startId: 'm0001', endId: 'm0003' }])
     await step($)
@@ -547,6 +552,7 @@ describe('mid-turn apply', () => {
     await aborted($)
     expect(seen.toasts[0]).toContain('could not parse')
     expect(seen.compactions).toHaveLength(1)
+    await clock.advance(1000)
     expect(seen.prompts).toEqual([CONTINUE_PROMPT])
   })
 
@@ -554,40 +560,72 @@ describe('mid-turn apply', () => {
   async function putOff($: any, on: On, isStartSeen = true) {
     const t = withCall()
     const w: World = { tokens: 100, rows: () => t.rows, skipCompaction: TURN_RUNS }
-    const { seen } = world(on, w)
+    const { clock, seen } = world(on, w)
     await start($)
     await compress($, [{ startId: 'm0001', endId: 'm0003' }])
     await step($)
     const ending = aborted($)
     if (isStartSeen) await $.turn.start({ turnId: 'turn-2', text: 'a notification' })
     await ending
+    await clock.advance(1000)
     expect(seen.prompts).toEqual([]) // the end of the turn that runs continues the work
     w.skipCompaction = undefined
-    return { t, seen }
+    return { t, clock, seen }
   }
 
   test('a turn that started before the compaction could run compacts at its end, then the stopped work goes on, once', async ($, on) => {
-    const { t, seen } = await putOff($, on)
+    const { t, clock, seen } = await putOff($, on)
     t.text('noted')
     await complete($, 'noted')
     expect(seen.compactions).toHaveLength(1)
+    await clock.advance(1000)
     expect(seen.prompts).toEqual([CONTINUE_PROMPT])
     await complete($, 'noted')
+    await clock.advance(1000)
     expect(seen.prompts).toHaveLength(1)
   })
 
   test('a refusal tells of a turn whose start was not seen: no prompt is queued, as it would start a turn before the next compaction', async ($, on) => {
-    const { t, seen } = await putOff($, on, false)
+    const { t, clock, seen } = await putOff($, on, false)
     t.text('noted')
     await complete($, 'noted')
     expect(seen.compactions).toHaveLength(1)
+    await clock.advance(1000)
     expect(seen.prompts).toEqual([CONTINUE_PROMPT])
   })
 
+  test('a turn that a waiting message starts during the compaction, its start held back until the turn end is dealt with, gets no prompt behind it; its end continues the work', async ($, on) => {
+    const { clock, seen } = world(on, { tokens: 100, rows: () => withCall().rows })
+    await start($)
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
+    await step($)
+    await aborted($)
+    expect(seen.compactions).toHaveLength(1)
+    await $.turn.start({ turnId: 'turn-2', text: 'a teammate wrote' })
+    await clock.advance(1000)
+    expect(seen.prompts).toEqual([])
+    await complete($)
+    await clock.advance(1000)
+    expect(seen.prompts).toEqual([CONTINUE_PROMPT])
+  })
+
+  test('the turn end does not wait for the prompt that continues the work, which enters only once the session is idle', async ($, on) => {
+    const { clock, seen } = world(on, { tokens: 100, rows: () => withCall().rows, submitted: new Promise(() => {}) })
+    await start($)
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
+    await step($)
+    let isOver = false
+    void aborted($).then(() => (isOver = true))
+    await clock.advance(1000)
+    expect(seen.prompts).toEqual([CONTINUE_PROMPT])
+    expect(isOver).toBe(true)
+  })
+
   test('that turn, interrupted by the user, ends the stopped work with it', async ($, on) => {
-    const { seen } = await putOff($, on)
+    const { clock, seen } = await putOff($, on)
     await stop($)
     await aborted($)
+    await clock.advance(1000)
     expect(seen.prompts).toEqual([])
   })
 
@@ -601,12 +639,13 @@ describe('mid-turn apply', () => {
         return 'Compaction canceled.'
       },
     }
-    const { seen } = world(on, w)
+    const { clock, seen } = world(on, w)
     await start($)
     await compress($, [{ startId: 'm0001', endId: 'm0003' }])
     await step($)
     await aborted($)
     expect(seen.compactions).toEqual([])
+    await clock.advance(1000)
     expect(seen.prompts).toEqual([])
     expect(seen.toasts).toEqual([])
     w.skipCompaction = undefined
@@ -617,23 +656,25 @@ describe('mid-turn apply', () => {
   })
 
   test('reports it when another plugin drops the prompt that continues the work', async ($, on) => {
-    const { seen } = world(on, { tokens: 100, rows: () => withCall().rows, failing: 'prompt dropped' })
+    const { clock, seen } = world(on, { tokens: 100, rows: () => withCall().rows, failing: 'prompt dropped' })
     await start($)
     await compress($, [{ startId: 'm0001', endId: 'm0003' }])
     await step($)
     await aborted($)
+    await clock.advance(1000)
     expect(seen.toasts).toEqual(['dcp: another plugin dropped the prompt dcp submitted: not now'])
   })
 
   test('a refused compaction keeps the queue, says why and continues the work; the next turn end compacts', async ($, on) => {
     const t = withCall()
     const w: World = { tokens: 100, rows: () => t.rows, skipCompaction: 'another plugin vetoed it' }
-    const { seen } = world(on, w)
+    const { clock, seen } = world(on, w)
     await start($)
     await compress($, [{ startId: 'm0001', endId: 'm0003' }])
     await step($)
     await aborted($)
     expect(seen.toasts).toEqual(['dcp: the compaction was refused, so the queued compressions wait for the next turn end: another plugin vetoed it'])
+    await clock.advance(1000)
     expect(seen.prompts).toEqual([CONTINUE_PROMPT])
     w.skipCompaction = undefined
     t.text('all done') // the next turn's answer
