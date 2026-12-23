@@ -551,7 +551,7 @@ describe('mid-turn apply', () => {
   })
 
   const TURN_RUNS = '$.session.compact: a turn is running' // what the engine says when a message that waited started a turn first
-  async function putOff($: any, on: On) {
+  async function putOff($: any, on: On, isStartSeen = true) {
     const t = withCall()
     const w: World = { tokens: 100, rows: () => t.rows, skipCompaction: TURN_RUNS }
     const { seen } = world(on, w)
@@ -559,7 +559,7 @@ describe('mid-turn apply', () => {
     await compress($, [{ startId: 'm0001', endId: 'm0003' }])
     await step($)
     const ending = aborted($)
-    await $.turn.start({ turnId: 'turn-2', text: 'a notification' })
+    if (isStartSeen) await $.turn.start({ turnId: 'turn-2', text: 'a notification' })
     await ending
     expect(seen.prompts).toEqual([]) // the end of the turn that runs continues the work
     w.skipCompaction = undefined
@@ -574,6 +574,14 @@ describe('mid-turn apply', () => {
     expect(seen.prompts).toEqual([CONTINUE_PROMPT])
     await complete($, 'noted')
     expect(seen.prompts).toHaveLength(1)
+  })
+
+  test('a refusal tells of a turn whose start was not seen: no prompt is queued, as it would start a turn before the next compaction', async ($, on) => {
+    const { t, seen } = await putOff($, on, false)
+    t.text('noted')
+    await complete($, 'noted')
+    expect(seen.compactions).toHaveLength(1)
+    expect(seen.prompts).toEqual([CONTINUE_PROMPT])
   })
 
   test('that turn, interrupted by the user, ends the stopped work with it', async ($, on) => {

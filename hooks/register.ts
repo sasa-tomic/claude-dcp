@@ -494,6 +494,7 @@ async function applyQueued($: Dollar, config: Config, state: State): Promise<voi
 
 async function compactQueued($: Dollar, config: Config, state: State): Promise<void> {
   const from = await $.session.id()
+  const { turn } = state
   state.compacting = {}
   $.ui.invalidate('ui.render')
   let applied: Applied | undefined
@@ -507,9 +508,10 @@ async function compactQueued($: Dollar, config: Config, state: State): Promise<v
     if (!applied) throw new Error('the compaction ran without dcp answering it: another plugin took it over, so the queue no longer matches the conversation')
   } catch (err) {
     if (state.compacting.canceled) return log($, `compaction canceled by a stop, the queue waits for the next turn end: ${(err as Error).message}`)
-    // a message that waited (a teammate's, a notification's) started a turn first: that turn is stopped before its next request instead
+    // a message that waited (a teammate's, a notification's) started a turn first: that turn is stopped before its next request instead.
+    // Its start may not have been seen here, and a prompt submitted now would start a turn before the next compaction, too, each time.
     if (!isTurnRunning(err)) throw err
-    state.turn.applyPending = true
+    Object.assign(turn, { running: true, applyPending: true })
     return log($, `compaction put off to the next request: ${err.message}`)
   } finally {
     state.compacting = null
