@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { AFTER_CALL, continuePrompt, limitNudge, prunePrompt, queuedResult, stopPrompt, systemPrompt, toolDescription } from './prompts'
+import { AFTER_CALL, CONTINUE_PROMPT, limitNudge, prunePrompt, queuedResult, stopPrompt, systemPrompt, toolDescription } from './prompts'
 
 const TOOL = 'mcp__dcp__compress'
 
@@ -88,9 +88,10 @@ describe('queuedResult', () => {
   })
 })
 
-describe('continuePrompt', () => {
-  test('is a short reminder that says what was removed', () => {
-    expect(continuePrompt('~5.0k removed')).toBe('<dcp-system-reminder>Compressions applied (~5.0k removed). Continue the task.</dcp-system-reminder>')
+describe('CONTINUE_PROMPT', () => {
+  test('is one line that claims no compaction, which may have failed', () => {
+    expect(CONTINUE_PROMPT).toMatch(/^<dcp-system-reminder>Continue the task[^\n]*<\/dcp-system-reminder>$/)
+    expect(CONTINUE_PROMPT).not.toMatch(/compress/i)
   })
 })
 

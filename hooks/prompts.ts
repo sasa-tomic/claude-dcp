@@ -51,8 +51,8 @@ export function queuedResult(messages: number, notes: readonly string[]): string
 /** A prompt this plugin submits, on one line: Claude Code always draws it, whatever a hook says. */
 const ownPrompt = (text: string) => `<dcp-system-reminder>${text}</dcp-system-reminder>`
 
-/** The prompt that continues a turn the plugin stopped to apply its compressions; the system prompt says what the reminder means. */
-export const continuePrompt = (removed: string) => ownPrompt(`Compressions applied (${removed}). Continue the task.`)
+/** Continues a turn the plugin stopped to apply its compressions, applied or not; the system prompt says what the reminder means. */
+export const CONTINUE_PROMPT = ownPrompt('Continue the task where it stopped, heeding what the user has said since.')
 
 /** The reply after a compress call: one non-empty word, so the turn's answer ends in text the transcript check finds and nothing is printed twice. */
 export const AFTER_CALL = `Write no text before the call; after it, answer with the single word ${COMPRESS_REPLY}.`

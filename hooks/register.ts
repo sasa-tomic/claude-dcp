@@ -5,7 +5,7 @@ import { API_REQUEST, claudeDir, commands, exec, run } from './platform'
 import { type CompressArgs, type CompressConfig, type Plan, PlanError, type Queued, UNKNOWN_ID, itemBody, keptOf, keptUserCount, mergeQueue, planCompression } from './compress'
 import { messageRef, tagLine, trailingRef } from './ids'
 import { COMPRESS_TOOL, COMPRESSED_BLOCK_HEADER, type Index, indexRows, tagOf } from './model'
-import { continuePrompt, limitNudge, prunePrompt, queuedResult, stopPrompt, systemPrompt, toolDescription } from './prompts'
+import { CONTINUE_PROMPT, limitNudge, prunePrompt, queuedResult, stopPrompt, systemPrompt, toolDescription } from './prompts'
 import { answeredRequests, approxTokens, blockReport, formatTokens, historyReport, resolveLimit, rowChars, tokensOf, tokensPerChar, userReport } from './nudges'
 import { isProtected } from './protected'
 import { applyPrunes, callSignature, markPruned, staleReminders, type StrategyConfig } from './strategies'
@@ -42,6 +42,11 @@ const shown = (text: string) => text.replace(INJECTED, '').trim()
 const HIDDEN = { type: 'Box' as const, props: { display: 'none' as const }, children: [] }
 /** A row's id as every drawing of it carries it: a tool group is prefixed, and one block of several has its index at the end. */
 const drawnId = (id: string) => id.replace('collapsed-', '').slice(0, 23)
+/** What a row is drawn under: its own id, and for each tool call it holds the call's, which the call's result shares. */
+const drawnIds = ({ uuid, message }: Row): string[] => [
+  ...(uuid ? [uuid] : []),
+  ...(Array.isArray(message?.content) ? message.content.filter((b: Row) => b.type === 'tool_use').map((b: Row) => b.id) : []),
+]
 /** A prompt the user sent: whatever tags it holds are the user's own words. */
 const isTyped = (origin: { kind: string }) => origin.kind === 'composer' || origin.kind === 'bridge'
 
@@ -226,36 +231,50 @@ async function readWhen<T>($: Dollar, ready: (rows: Row[], path: string) => T): 
   }
 }
 
-/** `applyPending`: a compress call queued ranges, so the next model request of the turn stops the turn to apply them.
-    `stopped`: the turn was stopped for that; its end applies them and continues the work with a prompt.
-    `ran`: the ids of the turn's tool calls, whose results the transcript must hold before the compaction runs over it.
-    `compacting`: this plugin's own compaction, running: whether it must happen whatever it saves, and what its hook applied.
-    `copying`: a compaction is being written, so what is drawn now is its copies; `copies`: the ids of those already written.
+/** What is known of one turn of the main conversation, from the end of the one before it to its own; a prompt can arrive while it runs.
+    `applyPending`: a compress call queued ranges, so the next model request stops the turn to apply them.
+    `stopped`: the turn was stopped for that; its end applies them.
+    `ran`: the ids of its tool calls, whose results the transcript must hold before the compaction runs over it.
     `ending`: the Stop hook held the turn back to ask for a compress; the turn has no work left, so its compression applies at its end. */
-type State = {
-  nextRef: number
-  seeded: boolean
-  allocating: Promise<unknown>
+type Turn = {
+  running: boolean
   sinceNudge: number
   queuedThisTurn: boolean
   applyPending: boolean
   stopped: boolean
   ran: string[]
-  compacting: { forced: boolean; applied?: Applied } | null
-  pruning: boolean
   ending: boolean
+}
+
+type TurnEnd = { reason: string; answer: string; usage?: TurnUsage }
+
+/** `unfinished`: a stopped turn left work no prompt has continued yet.
+    `settling`: what dcp does at the turn ends so far: a turn may start and end during it, and only one compaction may run.
+    `compacting`: this plugin's own compaction, running, and what its hook applied.
+    `copying`: a compaction is being written, so what is drawn now for the first time is its copies; `copies`: the ids of those already written;
+    `drawn`: the ids of the messages drawn outside of that. */
+type State = {
+  nextRef: number
+  seeded: boolean
+  allocating: Promise<unknown>
+  turn: Turn
+  unfinished: boolean
+  settling: Promise<unknown>
+  compacting: { applied?: Applied; canceled?: true } | null
+  pruning: boolean
   active: boolean
   copying: boolean
   copies: Set<string>
+  drawn: Set<string>
   status: string | undefined
 }
 
-const resetTurn = (state: State) => Object.assign(state, { sinceNudge: Infinity, queuedThisTurn: false, applyPending: false, stopped: false, ran: [], ending: false })
+const newTurn = (): Turn => ({ running: false, sinceNudge: Infinity, queuedThisTurn: false, applyPending: false, stopped: false, ran: [], ending: false })
 
-/** Submits a prompt of this plugin's own. $.prompt.submit skips the calling plugin's prompt.submit hook, so the turn is reset here. */
-async function submitOwn($: Dollar, state: State, text: string) {
-  resetTurn(state)
-  await $.prompt.submit({ text, asUser: true })
+/** Submits a prompt of this plugin's own. */
+async function submitOwn($: Dollar, text: string) {
+  const { drop } = await $.prompt.submit({ text, asUser: true })
+  if (drop !== undefined) throw new Error(`another plugin dropped the prompt dcp submitted: ${drop}`)
 }
 
 function guidance(idx: Index, rows: readonly Row[], scale: number) {
@@ -302,10 +321,10 @@ async function excess($: Dollar, config: Config): Promise<{ size: number; target
 /** The nudge after a tool result while the conversation is over the max, at most every `nudgeFrequency` results; none while a
     compression waits for the next request to apply it. */
 async function computeNudges($: Dollar, config: Config, state: State): Promise<string[]> {
-  if (state.sinceNudge < config.nudgeFrequency || state.applyPending) return []
+  if (state.turn.sinceNudge < config.nudgeFrequency || state.turn.applyPending) return []
   const over = await excess($, config)
   if (over === undefined) return []
-  state.sinceNudge = 0
+  state.turn.sinceNudge = 0
 
   return [limitNudge(COMPRESS_TOOL, over.size, over.target, over.advice)]
 }
@@ -322,7 +341,7 @@ async function reported<T>($: Dollar, work: () => Promise<T>): Promise<T> {
 
 /** What to tell the model when it is about to stop with the conversation over the max; undefined when there is nothing to ask. */
 async function stopReason($: Dollar, config: Config, state: State): Promise<string | undefined> {
-  if (state.queuedThisTurn) return undefined
+  if (state.turn.queuedThisTurn) return undefined
   const over = await excess($, config)
 
   return over && `${stopPrompt(COMPRESS_TOOL, over.size, over.target)}\n\n${over.advice}`
@@ -340,8 +359,47 @@ async function queueCompress($: Dollar, config: Config, state: State, args: Comp
   const id = await $.session.id()
   const { queue, notes } = mergeQueue(await readQueue($, id), plans)
   await writeQueue($, id, queue)
-  Object.assign(state, { sinceNudge: 0, queuedThisTurn: true, applyPending: true })
+  Object.assign(state.turn, { sinceNudge: 0, queuedThisTurn: true, applyPending: true })
   return queuedResult(plans.filter(p => queue.some(q => q.entry === p.entry)).reduce((n, p) => n + p.messageCount, 0), notes)
+}
+
+/** Applies the queue at a turn's end, once the transcript holds what the turn wrote. */
+async function compactAtEnd($: Dollar, config: Config, state: State, turn: Turn, e: TurnEnd) {
+  if (!turn.stopped && e.reason !== 'answer') return
+  const forced = turn.stopped || state.pruning
+  state.pruning = false
+  if ((await readQueue($, await $.session.id())).length === 0) return
+  await caughtUp($, (rows, path) => (turn.stopped ? assertAnswered(rows, turn.ran, path) : assertCurrent(rows, e.answer, path)))
+  if (!forced && !(await isWorthCompacting($, config))) return
+  await applyQueued($, config, state)
+}
+
+/** What dcp does once a turn has ended. Each step runs whatever became of the one before it: a failure is reported, and the work goes on
+    all the same. */
+async function settleTurn($: Dollar, config: Config, state: State, turn: Turn, e: TurnEnd) {
+  try {
+    await reported($, async () => {
+      await recordTurnStats($, e.usage)
+      await showStatus($, state)
+    })
+  } finally {
+    try {
+      await reported($, () => compactAtEnd($, config, state, turn, e))
+    } catch (err) {
+      // a reminder at the next result would have the model compress, and dcp stop the turn, before every request
+      state.turn.sinceNudge = 0
+      throw err
+    } finally {
+      await reported($, () => continueWork($, state))
+    }
+  }
+}
+
+/** Continues the work of a turn dcp stopped, whatever became of its compaction. Where another turn runs by now, its end does. */
+async function continueWork($: Dollar, state: State) {
+  if (!state.unfinished || state.turn.running) return
+  state.unfinished = false
+  await submitOwn($, CONTINUE_PROMPT)
 }
 
 /** The id of Claude Code's auto-memory section in the system prompt (verified on 2.1.316); absent when auto memory is off. */
@@ -396,9 +454,8 @@ async function compactionPays($: Dollar, config: Config, { scale, size, removed 
 type Applied = { draft: Draft; path: string; size: number; before: number; messages: number }
 
 /** The session.compact hook's answer to this plugin's own compaction: the transcript once it holds every message the engine hands
-    over, compacted as the queue and the strategies say, or skipped when that does not pay and is not `forced`. */
+    over, compacted as the queue and the strategies say. */
 async function answerCompaction($: Dollar, config: Config, state: State, messages: readonly SessionMessage[]) {
-  const forced = state.compacting!.forced
   const { rows, path } = await readWhen($, (rows, path) => {
     const known = new Set(rows.map(r => r.uuid))
     const missing = messages.filter(m => !known.has(m.handle))
@@ -406,7 +463,6 @@ async function answerCompaction($: Dollar, config: Config, state: State, message
     return { rows, path }
   })
   const draft = await draftCompaction($, rows, path, config)
-  if (!forced && !(await compactionPays($, config, draft))) return { skip: 'dcp: the queued compression does not remove enough yet' }
   const out = compactionMessages(messages, rows, draft.compaction)
   const saves = draft.plans.flatMap(p => p.saves)
   if (saves.length > 0) await run($, (await commands($)).mkdir(outputsDir(path)))
@@ -423,13 +479,12 @@ async function answerCompaction($: Dollar, config: Config, state: State, message
     (an edit, `/reload-plugins`), and the new instance would otherwise let Claude Code summarize the whole conversation. */
 const OWN_COMPACTION = 'dcp: apply the queued compressions'
 
-/** Applies the queue through the engine's compaction, then repairs what it wrote and records it. Returns what it removed, or undefined
-    when the compaction did not happen. Only between turns: the engine refuses a compaction while one runs. */
-async function applyQueued($: Dollar, config: Config, state: State, forced: boolean): Promise<string | undefined> {
+/** Applies the queue through the engine's compaction, then repairs what it wrote and records it. Only between turns: the engine refuses a compaction while one runs. */
+async function applyQueued($: Dollar, config: Config, state: State): Promise<void> {
   try {
-    return await compactQueued($, config, state, forced)
+    await compactQueued($, config, state)
   } finally {
-    // however it ended: while this is set nothing is drawn
+    // however it ended: while this is set nothing new is drawn
     if (state.copying) {
       state.copying = false
       $.ui.invalidate('ui.render')
@@ -437,27 +492,25 @@ async function applyQueued($: Dollar, config: Config, state: State, forced: bool
   }
 }
 
-async function compactQueued($: Dollar, config: Config, state: State, forced: boolean): Promise<string | undefined> {
+async function compactQueued($: Dollar, config: Config, state: State): Promise<void> {
   const from = await $.session.id()
-  state.compacting = { forced }
+  state.compacting = {}
+  $.ui.invalidate('ui.render')
   let applied: Applied | undefined
   try {
     const result = await $.session.compact({ instructions: OWN_COMPACTION })
     applied = state.compacting.applied
     if ('skip' in result && result.skip !== undefined) {
       if (applied) throw new Error(`the compaction was skipped after dcp answered it: ${result.skip}`)
-      // a forced compaction ends a turn stopped for it, whose work then has nothing to continue it
-      if (forced) throw new Error(`the compaction was refused, so the queued compressions wait for the next turn end: ${result.skip}`)
-      await log($, `compaction skipped: ${result.skip}`)
-      return undefined
+      throw new Error(`the compaction was refused, so the queued compressions wait for the next turn end: ${result.skip}`)
     }
     if (!applied) throw new Error('the compaction ran without dcp answering it: another plugin took it over, so the queue no longer matches the conversation')
   } catch (err) {
+    if (state.compacting.canceled) return log($, `compaction canceled by a stop, the queue waits for the next turn end: ${(err as Error).message}`)
     // a message that waited (a teammate's, a notification's) started a turn first: that turn is stopped before its next request instead
     if (!isTurnRunning(err)) throw err
-    state.applyPending = true
-    await log($, `compaction put off to the next request: ${err.message}`)
-    return undefined
+    state.turn.applyPending = true
+    return log($, `compaction put off to the next request: ${err.message}`)
   } finally {
     state.compacting = null
   }
@@ -465,17 +518,14 @@ async function compactQueued($: Dollar, config: Config, state: State, forced: bo
   // the conversation no longer holds the queue's ranges, whether or not the repair below succeeds
   await writeQueue($, from, [])
   const written = await repairTranscript($, path, size, messages)
-  for (const row of written) if (row.uuid) state.copies.add(drawnId(row.uuid))
+  for (const id of written.flatMap(drawnIds)) state.copies.add(drawnId(id))
   const { plans, pruned, removed, rewritten, scale, idx } = draft
   const gone = idx.calls.filter(c => plans.some(p => c.useRow >= p.s && c.useRow <= p.e) && !isProtected(c.name, c.input, config.protectedTools, config.protectedFilePatterns)).map(c => hashSignature(callSignature(c.name, c.input)))
   const estimated = scale === undefined ? undefined : tokensOf(removed, scale)
   await writeStats($, from, recordCompaction(await readStats($, from), { before, estimated, copied: written.length, gone }))
   const delta = `${sized(Math.abs(removed), scale)} ${removed >= 0 ? 'removed' : 'added'}`
   await log($, `compacted ${from}: ${plans.length} ranges compressed, ${pruned.size} tool calls pruned, ${delta} (estimated; measured at the next reply), cache rewrite ${sized(rewritten, scale)}`)
-  await $.ui.toast(`dcp: compressed ${plans.length} range(s), pruned ${pruned.size} tool call(s): ${delta} (estimated)`)
   await pin($, state, `${removed >= 0 ? 'compressed' : 'grew'} ${sized(Math.abs(removed), scale)} (estimate)`)
-
-  return delta
 }
 
 /** Repairs the rows after the compaction's boundary, written after byte `size` of the transcript (see repairPatches), once its
@@ -509,7 +559,7 @@ async function repairTranscript($: Dollar, path: string, size: number, messages:
 
 /** Whether the turn should stop before its next request so the queued compressions apply now: the compaction pays.
     Judged on the transcript as it stands, which may lag the latest tool results; they weigh little against the ranges. */
-async function stopForCompaction($: Dollar, config: Config): Promise<boolean> {
+async function isWorthCompacting($: Dollar, config: Config): Promise<boolean> {
   const { rows, path } = await loadTranscript($)
   return compactionPays($, config, await draftCompaction($, rows, path, config))
 }
@@ -560,7 +610,7 @@ async function showStatus($: Dollar, state: State) {
 }
 
 /** A command's output; a failure is its output too, since the engine would skip a hook that throws and print nothing. */
-async function answer($: Dollar, work: () => Promise<string>) {
+async function answer($: Dollar, work: () => Promise<string | undefined>) {
   try {
     return { text: await work() }
   } catch (err) {
@@ -634,7 +684,7 @@ async function startSession($: Dollar, config: Config, state: State, isInteracti
   if (!isInteractive) return
   state.active = true
   state.seeded = false // `/resume` starts another session, whose transcript has ids of its own
-  resetTurn(state)
+  Object.assign(state, { turn: newTurn(), unfinished: false })
   await $.command.register({ name: 'dcp-prune', description: 'Ask the model to compress closed work now', argumentHint: '[hint]' })
   await $.command.register({ name: 'dcp-stats', description: 'Show tokens dcp removed and the cache rewrites it caused' })
   await $.tool.register({
@@ -648,11 +698,19 @@ async function startSession($: Dollar, config: Config, state: State, isInteracti
 
 export const register: Register = (on, options) => {
   const config = options as unknown as Config
-  const state: State = { nextRef: 0, seeded: false, allocating: Promise.resolve(), sinceNudge: Infinity, queuedThisTurn: false, applyPending: false, stopped: false, ran: [], compacting: null, pruning: false, ending: false, active: false, copying: false, copies: new Set(), status: undefined }
+  const state: State = { nextRef: 0, seeded: false, allocating: Promise.resolve(), turn: newTurn(), unfinished: false, settling: Promise.resolve(), compacting: null, pruning: false, active: false, copying: false, copies: new Set(), drawn: new Set(), status: undefined }
 
   on('session.start', async ($, e, next) => {
     await startSession($, config, state, e.isInteractive)
 
+    return next(e)
+  })
+
+  // A resume, `/clear`, a branch or a rewind draws the conversation on a cleared screen, where nothing stands above the copies.
+  // Claude Code reuses each drawing until told otherwise, so the copies would stay hidden.
+  on('session.load', ($, e, next) => {
+    state.copies.clear()
+    $.ui.invalidate('ui.render')
     return next(e)
   })
 
@@ -670,7 +728,6 @@ export const register: Register = (on, options) => {
       await report($, new Error(shared))
       return { drop: `dcp: ${shared}` }
     }
-    resetTurn(state)
 
     return next({ ...e, context: [...(e.context ?? []), tagLine(await nextMessageRef($, state)).trim()] })
   })
@@ -689,8 +746,8 @@ export const register: Register = (on, options) => {
       }
     } else result = await next(e)
     if (result.deny !== undefined || next.signal.aborted) return result
-    state.ran.push(e.tool_use_id)
-    state.sinceNudge++
+    state.turn.ran.push(e.tool_use_id)
+    state.turn.sinceNudge++
     const nudges = await reported($, () => computeNudges($, config, state))
 
     return { ...result, context: [...(result.context ?? []), ...nudges, tagLine(await nextMessageRef($, state)).trim()] }
@@ -725,14 +782,14 @@ export const register: Register = (on, options) => {
       const hint = e.args.trim()
       $.clock.after(SUBMIT_DELAY_MS, async () => {
         try {
-          await submitOwn($, state, prunePrompt(COMPRESS_TOOL, hint))
+          await submitOwn($, prunePrompt(COMPRESS_TOOL, hint))
         } catch (err) {
           state.pruning = false
           await report($, err)
         }
       })
 
-      return 'Asked the model to compress closed work.'
+      return undefined
     }),
   )
 
@@ -740,12 +797,29 @@ export const register: Register = (on, options) => {
 
   on('ui.render', { component: 'PromptHint' }, async ($, e, next) => (state.status === undefined ? next(e) : next({ ...e, props: { ...e.props, tail: `dcp: ${state.status}` } })))
 
-  // Claude Code draws every message a compaction wrote under the ones already on the screen, so the conversation would repeat with each
-  // one: the copies are not drawn. A resumed session knows none and draws them, as nothing stands above them there.
-  on('ui.render', { component: ['UserMessage', 'AssistantMessage', 'ToolGroup', 'TurnDuration'] }, async (_$, e, next) => {
-    const isExpanded = 'isExpanded' in e.props && e.props.isExpanded
-    return !isExpanded && e.requestId !== 'placeholder' && (state.copying || state.copies.has(drawnId(e.requestId))) ? HIDDEN : next(e)
+  // A compaction clears the screen, and only what it expects not to draw again goes to the scrollback first. The copies it does draw again
+  // are hidden below, so the rows on the screen would be lost: a screen of blank rows under them moves them up into the scrollback.
+  on('ui.render', { component: 'Spinner' }, async (_$, e, next) => {
+    const spinner = await next(e)
+    if (state.compacting === null || e.viewport === undefined || e.viewport.isFullscreen !== false) return spinner
+    return { type: 'Box', props: { flexDirection: 'column' }, children: [{ type: 'Box', props: { height: e.viewport.rows }, children: [] }, spinner] }
   })
+
+  // Claude Code draws every message a compaction wrote under the ones already on the screen, so the conversation would repeat with each
+  // one: the copies are not drawn.
+  // Fullscreen draws the whole conversation again each time: its messages stay drawn while the copies are written, and a tool call is drawn
+  // once, where it first stood but under its copy's id, so it is never hidden.
+  on('ui.render', { component: ['UserMessage', 'AssistantMessage', 'ToolUse', 'ToolResult', 'ToolGroup', 'TurnDuration'] }, async (_$, e, next) => {
+    const id = drawnId(e.requestId)
+    const isFullscreen = e.viewport?.isFullscreen === true
+    const isCopy = isFullscreen && e.component.startsWith('Tool') ? false : state.copies.has(id) || (state.copying && !(isFullscreen && state.drawn.has(id)))
+    if (isCopy && e.requestId !== 'placeholder' && !('isExpanded' in e.props && e.props.isExpanded)) return HIDDEN
+    if (!state.copying) state.drawn.add(id)
+    return next(e)
+  })
+
+  // The compress call and its result are between dcp and the model; one that failed is drawn.
+  on('ui.render', { component: ['ToolUse', 'ToolResult'] }, async (_$, e, next) => (e.props.tool === COMPRESS_TOOL && !e.props.isErrored && !e.props.isExpanded ? HIDDEN : next(e)))
 
   // A block is stored as a user row, so the terminal would draw all it keeps as one message: fold it to one line, all of it on ctrl+o.
   // The messages it keeps stay drawn under that line, user messages dim as typed input and the agent's as markdown, so the conversation reads on across the fold.
@@ -766,9 +840,10 @@ export const register: Register = (on, options) => {
 
   on('classic.Stop', async ($, e, next) => {
     const result = await next(e)
-    if (!state.active || e.stop_hook_active || next.signal.aborted) return result
+    // another hook that holds the stop back has its own work for the model, which a word on compressing would end
+    if (!state.active || e.stop_hook_active || next.signal.aborted || result.block !== undefined) return result
     const block = await reported($, () => stopReason($, config, state))
-    state.ending = block !== undefined
+    state.turn.ending = block !== undefined
 
     return block === undefined ? result : { ...result, block }
   })
@@ -778,38 +853,47 @@ export const register: Register = (on, options) => {
   // Without this the context would only shrink when the turn ends, however long it runs.
   on('turn.step', async function* ($, e, next) {
     // a /dcp-prune turn, or one the Stop hook held back, compacts at its end: it has no task to continue
-    if (!state.active || e.agentId !== undefined || !state.applyPending || state.pruning || state.ending) return yield* next(e)
-    state.applyPending = false
-    if (!(await reported($, () => stopForCompaction($, config)))) return yield* next(e)
-    state.stopped = true
-    await $.turn.abort({ turnId: e.turnId })
+    const { turn } = state
+    if (!state.active || e.agentId !== undefined || !turn.applyPending || state.pruning || turn.ending) return yield* next(e)
+    turn.applyPending = false
+    // the user may have interrupted the turn meanwhile: it has ended then, and nothing continues it
+    if (!(await reported($, () => isWorthCompacting($, config))) || state.turn !== turn) return yield* next(e)
+    turn.stopped = true
+    try {
+      await reported($, () => $.turn.abort({ turnId: e.turnId }))
+    } catch (err) {
+      turn.stopped = false
+      throw err
+    }
 
     return { turnId: e.turnId, index: e.index, answer: '', toolUses: [], stopReason: null, usage: null }
   })
 
+  // Esc, on a turn or on the compaction after one: nothing goes on by itself
+  on('session.stop', ($, e, next) => {
+    state.unfinished = false
+    if (state.compacting) state.compacting.canceled = true
+    return next(e)
+  })
+
+  on('turn.start', ($, e, next) => {
+    if (e.agentId === undefined) state.turn.running = true
+    return next(e)
+  })
+
   on('turn.complete', async ($, e, next) => {
-    const result = await next(e)
-    if (!state.active || e.agentId !== undefined || next.signal.aborted) return result
-    await reported($, () => recordTurnStats($, e.usage))
-    await showStatus($, state)
-    if (state.stopped) {
-      state.stopped = false
-      const ran = state.ran
-      await reported($, async () => {
-        await caughtUp($, (rows, path) => assertAnswered(rows, ran, path))
-        const removed = await applyQueued($, config, state, true)
-        if (removed !== undefined) await submitOwn($, state, continuePrompt(removed))
-      })
-      return result
+    // closed before anything waits: the next turn may start meanwhile
+    const { turn } = state
+    const isMain = state.active && e.agentId === undefined
+    if (isMain) {
+      state.turn = newTurn()
+      if (turn.stopped) state.unfinished = true
     }
-    if (e.reason !== 'answer') return result
-    const forced = state.pruning
-    state.pruning = false
-    if ((await readQueue($, await $.session.id())).length === 0) return result
-    await reported($, async () => {
-      await caughtUp($, (rows, path) => assertCurrent(rows, e.answer, path))
-      await applyQueued($, config, state, forced)
-    })
+    const result = await next(e)
+    if (!isMain || (next.signal.aborted && !turn.stopped)) return result
+    const settled = state.settling.then(() => settleTurn($, config, state, turn, e))
+    state.settling = settled.catch(() => undefined)
+    await settled
 
     return result
   })

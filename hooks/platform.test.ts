@@ -16,7 +16,7 @@ describe('on Windows', () => {
 
   test('reads, repairs and sweeps through PowerShell scripts that take every path from the environment, none quoted in', async ($, on) => {
     const { seen } = await compact($, on)
-    expect(seen.toasts.at(-1)).toContain('dcp: compressed 1 range(s)')
+    expect(seen.compactions).toHaveLength(1)
     expect(seen.patches.length).toBeGreaterThan(0)
     expect(seen.shell).toContainEqual(['find', `${PROJECT}/dcp-outputs`, '-type', 'f', '-mmin', '+14400', '-delete'])
     for (const script of seen.scripts) expect(script).not.toContain(HOME)

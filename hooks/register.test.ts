@@ -6,7 +6,7 @@ import type { World } from './world.fixture'
 import { indexRows } from './model'
 import { tagLine } from './ids'
 import { inputTokens } from './nudges'
-import { AFTER_CALL } from './prompts'
+import { AFTER_CALL, CONTINUE_PROMPT } from './prompts'
 import { emptyStats, recordFirstRequest, recordCompaction, type TurnUsage } from './stats'
 import { Transcript } from './rows.fixture'
 import { isBoundary, parseTranscript, serializeTranscript, sinceBoundary } from './transcript'
@@ -430,6 +430,7 @@ describe('mid-turn apply', () => {
     return t
   }
   const aborted = ($: any) => $.turn.complete({ answer: '', durationMs: 1, isAborted: true, turnId: 'turn-1', reason: 'aborted' })
+  const stop = ($: any) => $.session.stop({ isTurnRunning: true, source: 'user', via: 'terminal' })
 
   test('the request after a compress call stops the turn; its end compacts and continues the work with a prompt', async ($, on) => {
     const { seen } = world(on, { tokens: 100, rows: () => withCall().rows })
@@ -441,7 +442,8 @@ describe('mid-turn apply', () => {
     expect(seen.compactions).toEqual([]) // the transcript holds the turn's last results only once it ended
     await aborted($)
     expect(seen.compactions).toHaveLength(1)
-    expect(seen.prompts).toEqual([expect.stringMatching(/^<dcp-system-reminder>Compressions applied \(~\d+\.\dk removed\)/)])
+    expect(seen.prompts).toEqual([CONTINUE_PROMPT])
+    expect(seen.toasts).toEqual([])
     expect(seen.origins).toEqual([expect.objectContaining({ asUser: true })])
     expect(await step($, 2)).toMatchObject({ answer: 'model answer' }) // stopped once: the next request goes out
   })
@@ -461,7 +463,161 @@ describe('mid-turn apply', () => {
     expect(seen.compactions).toHaveLength(1)
   })
 
-  test('a refused compaction keeps the queue, says why and continues nothing; the next turn end compacts', async ($, on) => {
+  test('a prompt that arrives while the turn runs loses neither its compression nor the calls it ran', async ($, on) => {
+    let rows = before().rows
+    const { clock, seen } = world(on, { tokens: 100, rows: () => rows })
+    await start($)
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
+    await submit($, 'and this too')
+    await step($)
+    expect(seen.aborts).toEqual(['turn-1'])
+    const ending = aborted($)
+    await clock.advance(500)
+    expect(seen.compactions).toEqual([]) // it waits for the compress call's result
+    rows = withCall().rows
+    await clock.advance(500)
+    await ending
+    expect(seen.compactions).toHaveLength(1)
+    expect(seen.prompts).toEqual(['and this too', CONTINUE_PROMPT])
+  })
+
+  test('a turn the user interrupts while dcp decides whether to stop it stays interrupted', async ($, on) => {
+    const t = withCall()
+    let reading: (() => Promise<unknown>) | undefined
+    const { seen } = world(on, {
+      tokens: 100,
+      rows: () => {
+        const interrupt = reading
+        reading = undefined
+        if (interrupt) void interrupt()
+        return t.rows
+      },
+    })
+    await start($)
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
+    let ended: Promise<unknown> | undefined
+    reading = () => (ended = aborted($))
+    await step($)
+    await ended
+    expect(seen.aborts).toEqual([])
+    t.text('all done') // the next turn's answer
+    await complete($)
+    expect(seen.prompts).toEqual([])
+  })
+
+  test('a turn that ends while the one before it still compacts waits for that compaction', async ($, on) => {
+    let rows = before().rows
+    const { clock, seen } = world(on, { tokens: 100, rows: () => rows })
+    await start($)
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
+    await step($)
+    const ending = aborted($)
+    await $.turn.start({ turnId: 'turn-2', text: 'a notification' })
+    const next = complete($, 'noted')
+    await clock.advance(500)
+    expect(seen.prompts).toEqual([])
+    rows = withCall().rows
+    await clock.advance(500)
+    await Promise.all([ending, next])
+    expect(seen.compactions).toHaveLength(1)
+    expect(seen.prompts).toEqual([CONTINUE_PROMPT])
+    expect(seen.toasts).toEqual([])
+  })
+
+  test('continues the work when the transcript never holds the results the compaction waits for', async ($, on) => {
+    const { clock, seen } = world(on, { tokens: 100, rows: () => before().rows })
+    await start($)
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
+    await step($)
+    const ending = aborted($)
+    await clock.advance(10000)
+    await ending
+    expect(seen.toasts.join('\n')).toContain('does not yet hold the results of')
+    expect(seen.compactions).toEqual([])
+    expect(seen.prompts).toEqual([CONTINUE_PROMPT])
+  })
+
+  test('compacts and continues the work when the statistics of the turn cannot be recorded', async ($, on) => {
+    const texts = { [sessionFile(ID, 'stats')]: JSON.stringify(emptyStats()) }
+    const { seen, texts: files } = world(on, { tokens: 100, rows: () => withCall().rows, texts })
+    await start($)
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
+    await step($)
+    files.set(sessionFile(ID, 'stats'), '{"segm')
+    await aborted($)
+    expect(seen.toasts[0]).toContain('could not parse')
+    expect(seen.compactions).toHaveLength(1)
+    expect(seen.prompts).toEqual([CONTINUE_PROMPT])
+  })
+
+  const TURN_RUNS = '$.session.compact: a turn is running' // what the engine says when a message that waited started a turn first
+  async function putOff($: any, on: On) {
+    const t = withCall()
+    const w: World = { tokens: 100, rows: () => t.rows, skipCompaction: TURN_RUNS }
+    const { seen } = world(on, w)
+    await start($)
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
+    await step($)
+    const ending = aborted($)
+    await $.turn.start({ turnId: 'turn-2', text: 'a notification' })
+    await ending
+    expect(seen.prompts).toEqual([]) // the end of the turn that runs continues the work
+    w.skipCompaction = undefined
+    return { t, seen }
+  }
+
+  test('a turn that started before the compaction could run compacts at its end, then the stopped work goes on, once', async ($, on) => {
+    const { t, seen } = await putOff($, on)
+    t.text('noted')
+    await complete($, 'noted')
+    expect(seen.compactions).toHaveLength(1)
+    expect(seen.prompts).toEqual([CONTINUE_PROMPT])
+    await complete($, 'noted')
+    expect(seen.prompts).toHaveLength(1)
+  })
+
+  test('that turn, interrupted by the user, ends the stopped work with it', async ($, on) => {
+    const { seen } = await putOff($, on)
+    await stop($)
+    await aborted($)
+    expect(seen.prompts).toEqual([])
+  })
+
+  test('Esc during the compaction of a stopped turn ends its work without an error; the next turn end compacts', async ($, on) => {
+    const t = withCall()
+    const w: World = {
+      tokens: 100,
+      rows: () => t.rows,
+      skipCompaction: async () => {
+        await stop($)
+        return 'Compaction canceled.'
+      },
+    }
+    const { seen } = world(on, w)
+    await start($)
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
+    await step($)
+    await aborted($)
+    expect(seen.compactions).toEqual([])
+    expect(seen.prompts).toEqual([])
+    expect(seen.toasts).toEqual([])
+    w.skipCompaction = undefined
+    t.text('all done')
+    await complete($)
+    expect(seen.compactions).toHaveLength(1)
+    expect(seen.prompts).toEqual([])
+  })
+
+  test('reports it when another plugin drops the prompt that continues the work', async ($, on) => {
+    const { seen } = world(on, { tokens: 100, rows: () => withCall().rows, failing: 'prompt dropped' })
+    await start($)
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
+    await step($)
+    await aborted($)
+    expect(seen.toasts).toEqual(['dcp: another plugin dropped the prompt dcp submitted: not now'])
+  })
+
+  test('a refused compaction keeps the queue, says why and continues the work; the next turn end compacts', async ($, on) => {
     const t = withCall()
     const w: World = { tokens: 100, rows: () => t.rows, skipCompaction: 'another plugin vetoed it' }
     const { seen } = world(on, w)
@@ -470,11 +626,22 @@ describe('mid-turn apply', () => {
     await step($)
     await aborted($)
     expect(seen.toasts).toEqual(['dcp: the compaction was refused, so the queued compressions wait for the next turn end: another plugin vetoed it'])
-    expect(seen.prompts).toEqual([])
+    expect(seen.prompts).toEqual([CONTINUE_PROMPT])
     w.skipCompaction = undefined
     t.text('all done') // the next turn's answer
     await complete($)
     expect(seen.compactions).toHaveLength(1)
+  })
+
+  test('after a refused compaction the next nudge waits for nudgeFrequency results, so the work is not stopped again at once', async ($, on) => {
+    world(on, { tokens: 110000, rows: () => withCall().rows, skipCompaction: 'another plugin vetoed it' })
+    await start($)
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
+    await step($)
+    await aborted($)
+    const contexts = []
+    for (let i = 0; i < 5; i++) contexts.push((await $.tool.call({ tool: 'Read', file_path: '/x' })).context!)
+    expect(contexts.map(c => c.length)).toEqual([1, 1, 1, 1, 2])
   })
 
   test('a queue the conversation no longer matches goes, saying why, instead of refusing every later turn end', async ($, on) => {
@@ -616,7 +783,6 @@ describe('turn.complete', () => {
     await complete($)
     expect(seen.compactions).toEqual([])
     expect(seen.toasts[0]).toMatch(/^dcp: /)
-    expect(seen.writes[LOG]).toContain('compaction skipped: dcp: ')
   })
 
   const bigConversation = () => {
@@ -659,11 +825,10 @@ describe('turn.complete', () => {
     expect(seen.compactions[0].some((m: any) => m.text.includes(`### Saved output: Bash ls\n${saved}`))).toBe(true)
   })
 
-  test('toasts the saving and pins it', async ($, on) => {
+  test('pins the saving, and toasts nothing', async ($, on) => {
     const { seen } = await queued($, on, () => bigConversation().rows)
     await complete($)
-    expect(seen.toasts).toHaveLength(1)
-    expect(seen.toasts[0]).toMatch(/^dcp: compressed 1 range\(s\), pruned 0 tool call\(s\): ~\d\.\dM removed \(estimated\)$/)
+    expect(seen.toasts).toEqual([])
     expect(await hintTail($, seen)).toMatch(/^dcp: compressed ~\d\.\dM \(estimate\)$/)
     expect(`dcp: ${seen.writes[STATUS]}`).toBe(await hintTail($, seen))
     expect(seen.writes[LOG]).toMatch(/~\d\.\dM removed \(estimated; measured at the next reply\), cache rewrite ~[\d.]+[kM]?/)
@@ -677,7 +842,7 @@ describe('turn.complete', () => {
     await complete($)
     expect(seen.compactions).toEqual([])
     expect(seen.writes[LOG]).toMatch(/compaction waits: it would remove ~[\d.]+k? of ~2\d\d\.\dk \(runs over ~70\.0k, removing at least ~40\.0k\)/)
-    expect(seen.writes[LOG]).toContain('compaction skipped: dcp: the queued compression does not remove enough yet')
+    expect(seen.asked).toBe(0) // Claude Code prints a line for each one it is asked for and a hook skips
     await compress($, [{ startId: 'm0003', endId: 'm0003' }])
     await complete($)
     expect(seen.compactions).toHaveLength(1)
@@ -702,7 +867,7 @@ describe('turn.complete', () => {
     await ($ as any).command.run({ command: 'dcp-prune', args: '' })
     await compress($, [{ startId: 'm0001', endId: 'm0001' }])
     await complete($)
-    expect(seen.toasts[0]).toMatch(/: \d+ characters removed \(estimated\)$/)
+    expect(seen.writes[LOG]).toMatch(/, \d+ characters removed \(estimated;/)
     expect(await hintTail($, seen)).toMatch(/^dcp: compressed \d+ characters \(estimate\)$/)
     expect(JSON.parse(seen.writes[sessionFile(ID, 'stats')]!).segments.at(-1)).not.toHaveProperty('estimated')
   })
@@ -846,10 +1011,10 @@ describe('/dcp-prune', () => {
     expect(seen.commands).toContain('dcp-prune')
   })
 
-  test('asks the model to compress, with the hint, and says so', async ($, on) => {
+  test('asks the model to compress, with the hint, and shows nothing itself', async ($, on) => {
     const { clock, seen } = world(on, { tokens: 100, rows: () => conversation().rows })
     await start($)
-    expect((await prune($, ' the audit work ')).text).toBe('Asked the model to compress closed work.')
+    expect(await prune($, ' the audit work ')).toEqual({})
     await clock.advance(1000)
     expect(seen.prompts).toEqual([expect.stringContaining('one mcp__dcp__compress call')])
     expect(seen.prompts[0]).toContain('Focus: the audit work')
@@ -913,11 +1078,11 @@ describe('/dcp-prune', () => {
 
 describe('classic.Stop', () => {
   const stop = ($: any, extra = {}) => $.classic.Stop({ stop_hook_active: false, ...extra })
-  async function toolTurn($: any, on: On, tokens: number | undefined, texts?: Record<string, string>) {
-    const w = world(on, { tokens, rows: () => conversation().rows, texts })
+  async function toolTurn($: any, on: On, tokens: number | undefined, texts?: Record<string, string>, held?: string) {
+    const w = world(on, { tokens, rows: () => conversation().rows, texts, held })
     await start($)
     await $.tool.call({ tool: 'Read', file_path: '/x' })
-    return w
+    return { ...w, held }
   }
 
   test('a compress made after the hold-back compacts at the turn end: the turn is not stopped, nothing is asked to continue', async ($, on) => {
@@ -938,6 +1103,13 @@ describe('classic.Stop', () => {
     expect(block).toMatch(/^End of turn\. The conversation is over its limit at ~[\d.]+k: call mcp__dcp__compress once, dropping at least ~/)
     expect(block).toContain('- m0001..m0003 ')
     expect(block).toContain(AFTER_CALL)
+  })
+
+  test('leaves a stop alone that another hook holds back for work of its own', async ($, on) => {
+    const { held } = await toolTurn($, on, 150001, undefined, 'fix the build')
+    expect((await stop($)).block).toBe(held)
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
+    expect(await step($)).toMatchObject({ answer: '' }) // the turn has work left, so its compression is applied mid-way
   })
 
   test('at the max limit, lets the stop through', async ($, on) => {
@@ -965,6 +1137,7 @@ describe('classic.Stop', () => {
     await toolTurn($, on, 110000)
     await compress($, [{ startId: 'm0001', endId: 'm0003' }])
     expect((await stop($)).block).toBeUndefined()
+    await $.turn.complete({ answer: '', durationMs: 1, isAborted: true, turnId: 't', reason: 'aborted' })
     await submit($)
     await $.tool.call({ tool: 'Read', file_path: '/x' })
     expect((await stop($)).block).toContain(OVER)
@@ -1013,6 +1186,39 @@ describe('classic.Stop', () => {
   })
 })
 
+describe('ui.render ToolUse and ToolResult', () => {
+  for (const component of ['ToolUse', 'ToolResult'] as const) {
+    test(`${component}: draws no compress call that went through; a failed one, an expanded one and another tool's as they are`, async ($, on) => {
+      const { seen } = world(on, { rows: () => [] })
+      const draw = (tool: string, over = {}) => ($.ui.render as any)({ surface: 'terminal', component, requestId: 'toolu_1', props: { tool_use_id: 'toolu_1', tool, input: {}, output: 'Queued', isErrored: false, isExpanded: false, isRunning: false, isInterrupted: false, ...over } })
+      expect(await draw(TOOL)).toMatchObject({ props: { display: 'none' } })
+      expect(seen.rendered).toEqual([])
+      await draw(TOOL, { isErrored: true })
+      await draw(TOOL, { isExpanded: true })
+      await draw('Read')
+      expect(seen.rendered).toHaveLength(3)
+    })
+  }
+})
+
+describe('ui.render Spinner', () => {
+  test('stands under a screen of blank rows while a compaction runs, in a terminal that scrolls', async ($, on) => {
+    const t = conversation()
+    const draw = (isFullscreen: boolean) => ($.ui.render as any)({ surface: 'terminal', component: 'Spinner', requestId: 'spinner', viewport: { columns: 80, rows: 24, isFullscreen }, props: { word: 'Compacting', message: null, suffix: '…', mode: 'requesting' } })
+    const drawn: any[] = []
+    const compacting = async () => void drawn.push(await draw(false), await draw(true))
+    const { seen } = world(on, { tokens: 100, rows: () => t.rows, compacting })
+    await start($)
+    await compress($, [{ startId: 'm0002', endId: 'm0003' }])
+    await complete($)
+    expect(seen.compactions).toHaveLength(1)
+    expect(drawn[0].children[0]).toMatchObject({ type: 'Box', props: { height: 24 }, children: [] })
+    const plain = await draw(false)
+    expect(drawn[0].children[1]).toEqual(plain)
+    expect(drawn[1]).toEqual(plain)
+  })
+})
+
 describe('ui.render UserMessage', () => {
   const render = ($: any, text: string, isExpanded = false, kind = 'unclassified') =>
     $.ui.render({ surface: 'terminal', component: 'UserMessage', requestId: 'u1', props: { text, origin: { kind }, isExpanded } })
@@ -1027,17 +1233,38 @@ describe('ui.render UserMessage', () => {
   })
 
   test('draws no copy of the messages a compaction wrote, whatever its id says of the block, and all of them when expanded', async ($, on) => {
-    const { seen, transcript } = world(on, { tokens: 100, rows: () => conversation().rows })
+    const t = conversation()
+    t.call('Read', { file_path: '/b' }, { id: 'toolu_kept', output: 'CCC' })
+    t.text('all done')
+    const { seen, transcript } = world(on, { tokens: 100, rows: () => t.rows })
     await start($)
     await compress($, [{ startId: 'm0002', endId: 'm0003' }])
     await complete($)
     const copy = sinceBoundary(transcript()).find(r => r.type === 'assistant')!.uuid
     const draw = (component: string, requestId: string, isExpanded = false) => ($.ui.render as any)({ surface: 'terminal', component, requestId, props: { text: 'x', isExpanded, origin: { kind: 'unclassified' } } })
-    for (const [component, id] of [['AssistantMessage', copy], ['ToolGroup', `collapsed-${copy}`], ['UserMessage', copy]]) expect(await draw(component!, id!)).toMatchObject({ props: { display: 'none' } })
+    for (const [component, id] of [['AssistantMessage', copy], ['ToolGroup', `collapsed-${copy}`], ['UserMessage', copy], ['ToolUse', 'toolu_kept'], ['ToolResult', 'toolu_kept']]) expect(await draw(component!, id!)).toMatchObject({ props: { display: 'none' } })
     expect(seen.rendered.filter(p => p.text === 'x')).toEqual([])
     await draw('UserMessage', copy, true)
     await draw('AssistantMessage', 'another')
     expect(seen.rendered.filter(p => p.text === 'x')).toHaveLength(2)
+    await $.session.load({ id: ID }) // resumed in the same process: nothing stands above the copies
+    await draw('AssistantMessage', copy)
+    expect(seen.rendered.filter(p => p.text === 'x')).toHaveLength(3)
+  })
+
+  test('keeps the conversation drawn in fullscreen while its copies are written, and draws each tool call, which stands there under its copy\'s id', async ($, on) => {
+    const t = conversation()
+    const draw = async (component: string, requestId: string) => (await ($.ui.render as any)({ surface: 'terminal', component, requestId, viewport: { columns: 80, rows: 24, isFullscreen: true }, props: component === 'ToolGroup' ? { calls: [], isExpanded: false } : { text: 'x', origin: { kind: 'unclassified' } } })).props?.display !== 'none'
+    const during: boolean[] = []
+    const compacting = async () => void during.push(await draw('AssistantMessage', 'original'), await draw('AssistantMessage', 'copy'), await draw('ToolGroup', 'collapsed-copy'))
+    const { transcript } = world(on, { tokens: 100, rows: () => t.rows, compacting })
+    await start($)
+    await draw('AssistantMessage', 'original')
+    await compress($, [{ startId: 'm0002', endId: 'm0003' }])
+    await complete($)
+    expect(during).toEqual([true, false, true])
+    const copy = sinceBoundary(transcript()).find(r => r.type === 'assistant')!.uuid
+    expect([await draw('AssistantMessage', 'original'), await draw('AssistantMessage', copy), await draw('ToolGroup', `collapsed-${copy}`)]).toEqual([true, false, true])
   })
 
   test('draws reminders when expanded, and those in a prompt the user sent, whose words they are', async ($, on) => {

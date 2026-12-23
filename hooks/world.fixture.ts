@@ -53,8 +53,8 @@ export const sessionFile = (id: string, kind: 'queue' | 'stats') => `${HOME}/.cl
 export const RATE = 2000
 const weighed = (rows: Row[], rate = RATE): Row[] => rows.map(r => (r.message?.usage && r.message.usage.output_tokens !== 0 && /^u\d{3}$/.test(r.uuid) ? { ...r, message: { ...r.message, usage: Object.fromEntries(Object.entries(r.message.usage).map(([k, v]) => [k, (v as number) * rate])) } } : r))
 
-/** `rows`: the transcript as the session writes it before any compaction; `appended`: what it writes after the first one. */
-export type World = { tokens?: number; appended?: unknown[]; rows: () => unknown[]; exists?: boolean; texts?: Record<string, string>; session?: { id: string }; readExit?: number; writeExit?: number; failing?: string; env?: Record<string, string>; saved?: boolean; folder?: string; memory?: boolean; hookEnv?: Record<string, string>; skipCompaction?: string; rate?: number }
+/** `rows`: the transcript as the session writes it before any compaction; `appended`: what it writes after the first one; `compacting`: runs before a compaction is written. */
+export type World = { tokens?: number; appended?: unknown[]; rows: () => unknown[]; exists?: boolean; texts?: Record<string, string>; session?: { id: string }; readExit?: number; writeExit?: number; failing?: string; env?: Record<string, string>; saved?: boolean; folder?: string; memory?: boolean; hookEnv?: Record<string, string>; skipCompaction?: string | (() => Promise<string>); held?: string; rate?: number; compacting?: () => Promise<void> }
 
 /** Whether Claude Code hands a session.compact hook the row as a message (2.1.355): not a meta row nor one shown only in the transcript, save a summary. */
 const handed = (row: Row) => (row.type === 'user' || row.type === 'assistant') && row.isMeta !== true && (row.isVisibleInTranscriptOnly !== true || row.isCompactSummary === true)
@@ -91,7 +91,7 @@ function compacted(rows: readonly Row[], out: readonly SessionMessage[], epoch: 
 export function world(on: On, w: World) {
   const clock = mock.clock(on)
   mock.env(on, { HOME, ...w.env })
-  const seen = { writes: {} as Record<string, string>, toasts: [] as string[], aborts: [] as string[], steps: [] as number[], tools: [] as any[], rendered: [] as any[], prompts: [] as string[], origins: [] as any[], shell: [] as string[][], scripts: [] as string[], commands: [] as string[], reads: [] as string[], compactions: [] as SessionMessage[][], patches: [] as { offset: number; text: string }[] }
+  const seen = { asked: 0, writes: {} as Record<string, string>, toasts: [] as string[], aborts: [] as string[], steps: [] as number[], tools: [] as any[], rendered: [] as any[], prompts: [] as string[], origins: [] as any[], shell: [] as string[][], scripts: [] as string[], commands: [] as string[], reads: [] as string[], compactions: [] as SessionMessage[][], patches: [] as { offset: number; text: string }[] }
   const files = new Map<string, { size: number }>([[SRC, { size: 1 }]])
   if (w.saved) files.set(`${PROJECT}/dcp-outputs/toolu_x.txt`, { size: 1 })
   const texts = new Map(Object.entries(w.texts ?? {}))
@@ -99,8 +99,9 @@ export function world(on: On, w: World) {
   let written = ''
   const transcript = () => serializeTranscript(weighed(w.rows() as Row[], w.rate)) + written
   // Claude Code's compaction: the messages it hands over, and what it writes for the answer, with both its mistakes
-  const handOver = () => {
-    if (w.skipCompaction !== undefined) return JSON.stringify({ skip: w.skipCompaction })
+  const handOver = async () => {
+    seen.asked++
+    if (w.skipCompaction !== undefined) return JSON.stringify({ skip: typeof w.skipCompaction === 'string' ? w.skipCompaction : await w.skipCompaction() })
     return JSON.stringify(sinceBoundary(parseTranscript(transcript(), SRC)).filter(handed).map(asMessage))
   }
   const write = (text: string) => {
@@ -111,8 +112,10 @@ export function world(on: On, w: World) {
     if (seen.compactions.length === 1 && w.appended) written += serializeTranscript(w.appended as Row[])
   }
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
+  on('session.load', () => ({ skip: 'no session to load in a test' }))
+  on('session.stop', (_$, e) => ({ isTurnRunning: e.isTurnRunning }))
   on('session.compact', (_$, e) => ({ messages: e.messages })) // core's summary, for a compaction no plugin answered
-  on('classic.Stop', () => ({}))
+  on('classic.Stop', () => (w.held === undefined ? {} : { block: w.held }))
   on('ui.render', (_$, e) => {
     seen.rendered.push(e.props)
     return { type: 'engine', ref: 1 } as any
@@ -133,6 +136,7 @@ export function world(on: On, w: World) {
     if (w.failing === 'prompt.submit') throw new Error('refused')
     seen.prompts.push(e.text)
     seen.origins.push(e.origin)
+    if (w.failing === 'prompt dropped') return { drop: 'not now' }
     return { text: e.text, context: e.context }
   })
   on('tool.call', (_$, e) => ({ result: `out of ${e.tool}`, text: `out of ${e.tool}` }) as any)
@@ -161,8 +165,8 @@ export function world(on: On, w: World) {
     expect(e.path).toBe(live())
     return { value: { kind: 'file' as const, size: ascii(transcript()).length, mtimeMs: 0, isLink: false } }
   })
-  on('fs.read', (_$, e) => {
-    if (e.path === COMPACT_IN) return { value: handOver() }
+  on('fs.read', async (_$, e) => {
+    if (e.path === COMPACT_IN) return { value: await handOver() }
     if (e.path === live()) {
       expect(e.as).toBe('text')
       return { value: ascii(transcript()).slice(e.offset ?? 0, e.length === undefined ? undefined : (e.offset ?? 0) + e.length) }
@@ -171,8 +175,9 @@ export function world(on: On, w: World) {
     if (text === undefined) throw new Error(`ENOENT: ${e.path}`)
     return { value: text }
   })
-  on('fs.write', (_$, e) => {
+  on('fs.write', async (_$, e) => {
     if (e.path === COMPACT_OUT) {
+      await w.compacting?.()
       write(e.text)
       return { value: undefined }
     }
