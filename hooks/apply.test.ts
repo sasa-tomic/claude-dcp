@@ -99,6 +99,20 @@ describe('planCompaction', () => {
     ])
   })
 
+  test('builds a message a range holds in part from its other rows: the call the range dropped does not come back without its result', () => {
+    const t = new Transcript()
+    t.prompt('go', 'm0001') // 0, 1
+    t.call('Bash', { command: 'x' }, { msg: 'a1', id: 'c1', ref: 'm0002' }) // 2 use, 3 result, 4 tag
+    t.call('Bash', { command: 'y' }, { msg: 'a1', id: 'c2', isError: true }) // 5 use, 6 result
+    const edited = t.rows.map((r, i) => (i === 5 ? { ...r, message: { ...r.message, content: [{ type: 'tool_use', id: 'c2', name: 'Bash', input: { command: 'PRUNED' } }] } } : r))
+    const c = planCompaction(t.rows, edited, [plan(2, 4, 'S')], 1)
+    expect([...c.fates]).toEqual([
+      [2, [{ role: 'user', text: wrapBlock(1, 'S'), toolUses: [] }]],
+      [3, []],
+      [5, [{ role: 'assistant', text: '', toolUses: [{ tool_use_id: 'c2', tool: 'Bash', input: { command: 'PRUNED' } }] }]],
+    ])
+  })
+
   test('carries a message the user sent while a turn ran, owned by a replaced message, as a message of its own with its id', () => {
     const t = new Transcript()
     t.prompt('go', 'm0001') // 0, 1

@@ -25,7 +25,8 @@ function owners(rows: readonly Row[]): number[] {
   return rows.map((row, i) => (isMessage(row) ? (last = i) : last))
 }
 
-/** A message built anew from `edited`'s rows `group`: one assistant message's rows, or one user row. */
+/** A message built anew from `edited`'s rows `group`: one user row, or the rows of one assistant message no range holds (results may
+    stand between its calls, so a range may hold some of them). */
 function built(edited: readonly Row[], group: readonly number[]): SessionMessage {
   const first = edited[group[0]]
   if (first.type === 'assistant') {
@@ -77,7 +78,7 @@ export function planCompaction(rows: readonly Row[], edited: readonly Row[], pla
   const changed = new Set(rows.flatMap((row, i) => ((edited[i] !== row || inRange(i) || isResupplied(row)) && owner[i] >= 0 && !fates.has(owner[i]) ? [owner[i]] : [])))
   for (const m of [...changed].sort((a, b) => a - b)) {
     if (fates.has(m)) continue
-    const group = rows[m].type === 'assistant' ? rows.flatMap((row, i) => (row.type === 'assistant' && row.message?.id === rows[m].message.id ? [i] : [])) : [m]
+    const group = rows[m].type === 'assistant' ? rows.flatMap((row, i) => (row.type === 'assistant' && row.message?.id === rows[m].message.id && !inRange(i) ? [i] : [])) : [m]
     group.forEach((i, k) => fates.set(i, k === 0 ? [built(edited, group)] : []))
   }
 

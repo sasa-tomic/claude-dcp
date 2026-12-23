@@ -84,7 +84,12 @@ describe('assertAnswered', () => {
   })
 
   test('names the calls whose result the transcript does not hold yet', () => {
-    expect(() => assertAnswered([use('a'), result('a'), use('b'), use('c')], [], 'p')).toThrow('p does not yet hold the results of b, c; it lags the session')
+    const parallel = [use('b'), use('c')].map(row => ({ ...row, message: { ...row.message, id: 'a-b' } }))
+    expect(() => assertAnswered([use('a'), result('a'), ...parallel], [], 'p')).toThrow('p does not yet hold the results of b, c; it lags the session')
+  })
+
+  test('waits for no result of a call the model has answered after: none will come', () => {
+    expect(() => assertAnswered([use('lost'), use('a'), result('a')], ['a'], 'p')).not.toThrow()
   })
 
   test('names a call the session ran that the transcript does not hold at all yet', () => {
