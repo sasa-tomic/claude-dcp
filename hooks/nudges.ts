@@ -29,7 +29,8 @@ export const inputTokens = (usage: TurnUsage) => usage.input_tokens + usage.cach
 
 type Request = { first: number; usage: TurnUsage }
 
-/** The model's answered requests in file order, with the counts the API reported: one per assistant message id, which may span rows. */
+/** The model's answered requests in file order, with the counts the API reported: one per assistant message id, which may span rows.
+    Answers a compaction copied are none of them: Claude Code sets their usage to zero (verified on 2.1.355). */
 export function answeredRequests(rows: readonly Row[]): Request[] {
   const found: Request[] = []
   for (let i = 0; i < rows.length; i++) {
@@ -37,7 +38,7 @@ export function answeredRequests(rows: readonly Row[]): Request[] {
     if (message?.usage === undefined || message.model === SYNTHETIC_MODEL) continue
     let last = i
     while (rows[last + 1]?.type === 'assistant' && rows[last + 1].message?.id === message.id) last++
-    found.push({ first: i, usage: rows[last].message.usage })
+    if (inputTokens(rows[last].message.usage) > 0) found.push({ first: i, usage: rows[last].message.usage })
     i = last
   }
 

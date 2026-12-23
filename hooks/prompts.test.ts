@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { AFTER_CALL, continuePrompt, iterationNudge, limitNudge, prunePrompt, queuedResult, systemPrompt, toolDescription } from './prompts'
+import { AFTER_CALL, continuePrompt, limitNudge, prunePrompt, queuedResult, stopPrompt, systemPrompt, toolDescription } from './prompts'
 
 const TOOL = 'mcp__dcp__compress'
 
@@ -21,9 +21,10 @@ describe('systemPrompt', () => {
     expect(text).toContain("Never compress a turn's final answer: end each range at a tool-output id.")
   })
 
-  test('says small compressions wait until they pay for their cache rewrite, and says nothing about subagents', () => {
+  test('leaves the timing to the reminders and the recent thread whole, and says nothing about subagents', () => {
     const text = systemPrompt(TOOL, [], false)
-    expect(text).toContain('Small drops stay queued until together they are worth the cache rewrite that applying them causes.')
+    expect(text).toContain('A <dcp-system-reminder> says when it is due and how much to drop; until then, just work.')
+    expect(text).toContain('leave the recent thread whole')
     expect(text).not.toMatch(/subagent/i)
   })
 
@@ -61,35 +62,35 @@ describe('toolDescription', () => {
 
 describe('limitNudge', () => {
   test('is a system-reminder that names the tool and carries the guidance before the closing tag', () => {
-    const text = limitNudge(TOOL, 'G')
+    const text = limitNudge(TOOL, 82000, 52000, 'G')
     expect(text.startsWith('<dcp-system-reminder>\n')).toBe(true)
-    expect(text).toContain(`You MUST call ${TOOL} now`)
+    expect(text).toContain(`over its limit at ~82.0k: call ${TOOL} once, dropping at least ~52.0k of closed work, oldest first`)
     expect(text.endsWith('\n\nG\n</dcp-system-reminder>')).toBe(true)
   })
 
   test('has no blank guidance slot when there is no guidance', () => {
-    expect(limitNudge(TOOL, '')).not.toContain('\n\n')
+    expect(limitNudge(TOOL, 82000, 52000, '')).not.toContain('\n\n')
   })
 })
 
-describe('iterationNudge', () => {
-  test('is a system-reminder naming the tool, with the guidance', () => {
-    const text = iterationNudge(TOOL, 'G')
-    expect(text).toContain(`call ${TOOL} on it now`)
-    expect(text.endsWith('\n\nG\n</dcp-system-reminder>')).toBe(true)
+describe('stopPrompt', () => {
+  test('asks the same of a turn that ends, and for no text around the call', () => {
+    const text = stopPrompt(TOOL, 82000, 52000)
+    expect(text).toContain('dropping at least ~52.0k')
+    expect(text.endsWith(AFTER_CALL)).toBe(true)
   })
 })
 
 describe('queuedResult', () => {
   test('says how many messages were queued, when they are removed, and what an earlier call already covered', () => {
-    expect(queuedResult(1, ['a skipped'])).toMatch(/^Queued 1 message for compression\. .*before your next step.*\na skipped$/s)
+    expect(queuedResult(1, ['a skipped'])).toMatch(/^Queued 1 message for compression\. .*once the queue adds up to what the reminder asked for.*\na skipped$/s)
     expect(queuedResult(2, [])).toMatch(/^Queued 2 messages /)
   })
 })
 
 describe('continuePrompt', () => {
   test('is a short reminder that says what was removed', () => {
-    expect(continuePrompt('~5.0k removed')).toBe('<dcp-system-reminder>\nCompressions applied (~5.0k removed). Continue the task.\n</dcp-system-reminder>')
+    expect(continuePrompt('~5.0k removed')).toBe('<dcp-system-reminder>Compressions applied (~5.0k removed). Continue the task.</dcp-system-reminder>')
   })
 })
 
@@ -98,11 +99,11 @@ describe('prunePrompt', () => {
     const text = prunePrompt(TOOL, '')
     expect(text).toContain(`one ${TOOL} call`)
     expect(text).toContain('Keep every message the upcoming tasks need.')
-    expect(text.endsWith(`${AFTER_CALL}\n</dcp-system-reminder>`)).toBe(true)
+    expect(text.endsWith(`${AFTER_CALL}</dcp-system-reminder>`)).toBe(true)
     expect(text).not.toContain('Focus')
   })
 
   test('puts the hint in before the closing instruction', () => {
-    expect(prunePrompt(TOOL, 'the audit work')).toContain('Focus: the audit work\nWrite no text before the call;')
+    expect(prunePrompt(TOOL, 'the audit work')).toContain('Focus: the audit work Write no text before the call;')
   })
 })

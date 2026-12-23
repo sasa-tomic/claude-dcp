@@ -1,15 +1,16 @@
+import { approxTokens } from './nudges'
 import { ANSWERED_TURNS, COMPRESS_REPLY, KEPT_HEADER, KEPT_USER_LIMIT, RECENT_AI_MESSAGES } from './compress'
 
 /** `memory`: Claude Code's auto memory is on, so what later sessions may need is saved there before its range is dropped. */
 export function systemPrompt(tool: string, protectedTools: readonly string[], memory: boolean): string {
   const sections = [
-    'Every request re-sends the whole conversation: stale content costs tokens and attention on every step. Keep the context as short as possible at all times: drop each stretch the moment it closes, not as cleanup later. A short context also makes each drop cheap, since a drop rewrites the cache from its first change on.',
-    `${tool} is your only context tool: it drops ranges of the conversation by their IDs; you never write their content. A call takes effect before your next step if that saves enough, otherwise when the turn ends; a <dcp-system-reminder> continues you after it.`,
+    'Closed work leaves the conversation in bulk, rarely: each removal makes the whole conversation be written to the cache again. A <dcp-system-reminder> says when it is due and how much to drop; until then, just work.',
+    `${tool} is your only context tool: it drops ranges of the conversation by their IDs; you never write their content. What it drops is removed before your next step once it adds up to enough, and a <dcp-system-reminder> continues you.`,
     '<dcp-message-id> tags and <dcp-system-reminder> blocks are injected metadata; never write them. Reminders list the uncompressed ranges with their sizes.',
     'DROP a range once nothing in it is needed for the upcoming tasks: settled research, verified work, dead ends, failed attempts, superseded reads and output.',
     'KEEP every message the upcoming tasks need (files being edited, exact errors, findings, decisions, text you will quote, work in progress): end or split ranges around them.',
     `Delete big tool outputs first. Compression always keeps verbatim: the user's messages (up to ${KEPT_USER_LIMIT}; past that, list marginal ones in drop), your last ${RECENT_AI_MESSAGES} text messages, and the answers of the last ${ANSWERED_TURNS} turns. Never compress a turn's final answer: end each range at a tool-output id.`,
-    'Drop what has closed at once, not at a limit: one call with several ranges, largest and oldest first. When unsure whether a stretch is still needed, drop it: a dropped file can be read again. Small drops stay queued until together they are worth the cache rewrite that applying them causes.',
+    'Drop oldest first, in one call with several ranges, and leave the recent thread whole: what the current step reads, found or changed. When unsure whether a recent message is still needed, keep it.',
   ]
   if (memory)
     sections.push(
@@ -34,47 +35,32 @@ drop: once the conversation keeps more than ${KEPT_USER_LIMIT} user messages, ID
 
 const reminder = (lines: string[], guidance: string) => ['<dcp-system-reminder>', ...lines, ...(guidance ? ['', guidance] : []), '</dcp-system-reminder>'].join('\n')
 
-/** Over the max limit: compress now. */
-export function limitNudge(tool: string, guidance: string): string {
-  return reminder(
-    [
-      'CRITICAL: the context is over the maximum limit.',
-      `You MUST call ${tool} now, before continuing the task. Finish an atomic step in progress first.`,
-      'Drop as much closed history as is safe in one call, largest and oldest first; the ranges below can be passed as they are. Keep every message the upcoming tasks need.',
-    ],
-    guidance,
-  )
-}
+const due = (tool: string, size: number, target: number) =>
+  `The conversation is over its limit at ${approxTokens(size)}: call ${tool} once, dropping at least ${approxTokens(target)} of closed work, oldest first. Keep the recent thread and every message the upcoming tasks need.`
 
-/** Over the min limit, many tool results into a turn: compress what has closed. */
-export function iterationNudge(tool: string, guidance: string): string {
-  return reminder(
-    [
-      'The context is over the minimum limit and you have been working for a while since the last user message.',
-      `If a range below is closed (finished research, verified work, dead ends, superseded reads and output), call ${tool} on it now. Keep what the next steps need.`,
-    ],
-    guidance,
-  )
+/** Over the max, after a tool result. */
+export function limitNudge(tool: string, size: number, target: number, guidance: string): string {
+  return reminder([due(tool, size, target), 'Finish an atomic step in progress first. The ranges below can be passed as they are.'], guidance)
 }
 
 /** The compress tool's answer: what was queued, what an earlier call already covered, and when it takes effect. */
 export function queuedResult(messages: number, notes: readonly string[]): string {
-  return [`Queued ${messages} message${messages === 1 ? '' : 's'} for compression. They are removed before your next step if that saves enough, otherwise when the turn ends. Do not include them in another call.`, ...notes].join('\n')
+  return [`Queued ${messages} message${messages === 1 ? '' : 's'} for compression. They are removed once the queue adds up to what the reminder asked for. Do not include them in another call.`, ...notes].join('\n')
 }
 
+/** A prompt this plugin submits, on one line: Claude Code always draws it, whatever a hook says. */
+const ownPrompt = (text: string) => `<dcp-system-reminder>${text}</dcp-system-reminder>`
+
 /** The prompt that continues a turn the plugin stopped to apply its compressions; the system prompt says what the reminder means. */
-export const continuePrompt = (removed: string) => reminder([`Compressions applied (${removed}). Continue the task.`], '')
+export const continuePrompt = (removed: string) => ownPrompt(`Compressions applied (${removed}). Continue the task.`)
 
 /** The reply after a compress call: one non-empty word, so the turn's answer ends in text the transcript check finds and nothing is printed twice. */
 export const AFTER_CALL = `Write no text before the call; after it, answer with the single word ${COMPRESS_REPLY}.`
 
 /** What /dcp-prune asks: drop the largest closed chunks, whatever the context size. */
 export function prunePrompt(tool: string, hint: string): string {
-  return reminder(
-    [
-      `/dcp-prune: one ${tool} call dropping closed work, largest first. Keep every message the upcoming tasks need.${hint ? ` Focus: ${hint}` : ''}`,
-      AFTER_CALL,
-    ],
-    '',
-  )
+  return ownPrompt(`/dcp-prune: one ${tool} call dropping closed work, largest first. Keep every message the upcoming tasks need.${hint ? ` Focus: ${hint}` : ''} ${AFTER_CALL}`)
 }
+
+/** Over the max, at a turn's end. */
+export const stopPrompt = (tool: string, size: number, target: number) => `End of turn. ${due(tool, size, target)} ${AFTER_CALL}`

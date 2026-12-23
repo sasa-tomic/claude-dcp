@@ -10,9 +10,9 @@ export function wrapBlock(blockId: number, kept: string): string {
   return body.length === 0 ? `${COMPRESSED_BLOCK_HEADER}\n${footer}` : `${COMPRESSED_BLOCK_HEADER}\n${body}\n\n${footer}`
 }
 
-/** A row Claude Code hands a compaction as a message (verified on 2.1.326): not a meta row (a Stop hook's feedback) nor a row shown only
-    in the transcript (a summary of Claude Code's own compaction), which it hands over as neither. */
-export const isMessage = (row: Row) => (row.type === 'user' || row.type === 'assistant') && row.isMeta !== true && row.isVisibleInTranscriptOnly !== true
+/** A row Claude Code hands a compaction as a message (verified on 2.1.355): not a meta row (a Stop hook's feedback) nor a row shown only
+    in the transcript, save the summary of Claude Code's own compaction, which is marked so and handed over all the same. */
+export const isMessage = (row: Row) => (row.type === 'user' || row.type === 'assistant') && row.isMeta !== true && (row.isVisibleInTranscriptOnly !== true || row.isCompactSummary === true)
 
 /** What the compaction makes of the transcript's message rows, by row: absent, the message stays as Claude Code has it, with the rows
     after it that it owns (attachments); else the messages built in its place, none to drop it. `rows` is the transcript as it would read
@@ -47,7 +47,7 @@ const isRemovable = (row: Row) => tagOf(row) !== null || isQueuedCommand(row) ||
 /** The session context Claude Code attaches anew after every compaction (seen after its boundary in a live session): carried into a
     message's text it would reach the model twice. */
 const RESUPPLIED = new Set(['environment', 'model', 'deferred_tools_delta', 'agent_listing_delta', 'mcp_instructions_delta', 'skill_listing', 'instructions', 'session_context', 'date', 'remote_session_change', 'prompt_snapshot'])
-const isResupplied = (row: Row) => RESUPPLIED.has(row.attachment?.type) || String(row.attachment?.hookName ?? '').startsWith('SessionStart')
+export const isResupplied = (row: Row) => RESUPPLIED.has(row.attachment?.type) || String(row.attachment?.hookName ?? '').startsWith('SessionStart')
 
 /** The compaction of `rows` that replaces each plan's range with a block (numbered from `nextBlockId` in range order) and
     builds anew each message whose rows, or rows it owns, `edited` (the rows with the strategies applied, same length) changed or a
@@ -194,3 +194,6 @@ export function repairPatches(lines: readonly string[], before: { uuids: Readonl
     return patches
   })
 }
+
+/** Whether `$.session.compact` refused because a turn runs, which it says in its message alone (verified on 2.1.355). */
+export const isTurnRunning = (err: unknown): err is Error => err instanceof Error && err.message.includes('$.session.compact: a turn is running')

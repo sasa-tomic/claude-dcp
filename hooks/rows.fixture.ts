@@ -21,9 +21,9 @@ export class Transcript {
     return this.rows.length - 1
   }
 
-  /** A prompt row, from `origin` (the user's: 'human') and, with `ref`, the hidden-context attachment row that carries its id. */
-  prompt(text: string, ref?: string, origin?: string): number {
-    const row = this.push({ type: 'user', message: { role: 'user', content: text }, ...(origin ? { origin: { kind: origin } } : {}) })
+  /** A prompt row, which `turnOrigin` started (the user: 'human'; the rows of a session started inside another one name no other origin), and, with `ref`, the hidden-context attachment row that carries its id. */
+  prompt(text: string, ref?: string, turnOrigin?: string): number {
+    const row = this.push({ type: 'user', message: { role: 'user', content: text }, ...(turnOrigin ? { turnOrigin } : {}) })
     if (ref) this.tag(ref)
     return row
   }
@@ -32,9 +32,9 @@ export class Transcript {
     this.push({ type: 'attachment', attachment: { type: 'hook_additional_context', content: [tagLine(ref).trim()], hookName: 'prompt.submit', hookEvent: 'UserPromptSubmit' } })
   }
 
-  /** A message that arrived while a turn ran, which the turn took in, and (with `ref`) the tag row that carries its id. */
-  queued(prompt: string, origin: string, ref?: string): number {
-    const row = this.push({ type: 'attachment', attachment: { type: 'queued_command', prompt, origin: { kind: origin }, commandMode: 'prompt' } })
+  /** A message `from` the user ('human') or another sender that arrived while a turn ran, which the turn took in, and (with `ref`) the tag row that carries its id. */
+  queued(prompt: string, from: string, ref?: string): number {
+    const row = this.push({ type: 'attachment', attachment: { type: 'queued_command', prompt, commandMode: 'prompt', ...(from === 'human' ? { humanTurn: true } : { origin: { kind: from } }) } })
     if (ref) this.tag(ref)
     return row
   }

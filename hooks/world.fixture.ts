@@ -49,11 +49,15 @@ export async function hintTail($: any, seen: { rendered: any[] }): Promise<strin
 }
 export const sessionFile = (id: string, kind: 'queue' | 'stats') => `${HOME}/.claude/dcp/${id}.${kind}.json`
 
-/** `rows`: the transcript as the session writes it before any compaction; `appended`: what it writes after the first one. */
-export type World = { tokens?: number; appended?: unknown[]; rows: () => unknown[]; exists?: boolean; texts?: Record<string, string>; session?: { id: string }; readExit?: number; writeExit?: number; failing?: string; env?: Record<string, string>; saved?: boolean; folder?: string; memory?: boolean; hookEnv?: Record<string, string>; skipCompaction?: string }
+/** How many times the tokens a Transcript counts the world's API reports, so a conversation of a few rows weighs as much as a long one. */
+export const RATE = 2000
+const weighed = (rows: Row[], rate = RATE): Row[] => rows.map(r => (r.message?.usage && r.message.usage.output_tokens !== 0 && /^u\d{3}$/.test(r.uuid) ? { ...r, message: { ...r.message, usage: Object.fromEntries(Object.entries(r.message.usage).map(([k, v]) => [k, (v as number) * rate])) } } : r))
 
-/** Whether Claude Code hands a session.compact hook the row as a message (2.1.326): not a meta row nor one shown only in the transcript. */
-const handed = (row: Row) => (row.type === 'user' || row.type === 'assistant') && row.isMeta !== true && row.isVisibleInTranscriptOnly !== true
+/** `rows`: the transcript as the session writes it before any compaction; `appended`: what it writes after the first one. */
+export type World = { tokens?: number; appended?: unknown[]; rows: () => unknown[]; exists?: boolean; texts?: Record<string, string>; session?: { id: string }; readExit?: number; writeExit?: number; failing?: string; env?: Record<string, string>; saved?: boolean; folder?: string; memory?: boolean; hookEnv?: Record<string, string>; skipCompaction?: string; rate?: number }
+
+/** Whether Claude Code hands a session.compact hook the row as a message (2.1.355): not a meta row nor one shown only in the transcript, save a summary. */
+const handed = (row: Row) => (row.type === 'user' || row.type === 'assistant') && row.isMeta !== true && (row.isVisibleInTranscriptOnly !== true || row.isCompactSummary === true)
 
 /** The message the engine hands a session.compact hook for a transcript row. */
 const asMessage = (row: Row): SessionMessage => ({ role: row.type, text: row.type === 'assistant' ? assistantText(row) : typeof row.message.content === 'string' ? row.message.content : '', toolUses: [], handle: row.uuid })
@@ -93,7 +97,7 @@ export function world(on: On, w: World) {
   const texts = new Map(Object.entries(w.texts ?? {}))
   // what Claude Code wrote at its compactions, patched in place by dcp, then what the session wrote after them
   let written = ''
-  const transcript = () => serializeTranscript(w.rows() as Row[]) + written
+  const transcript = () => serializeTranscript(weighed(w.rows() as Row[], w.rate)) + written
   // Claude Code's compaction: the messages it hands over, and what it writes for the answer, with both its mistakes
   const handOver = () => {
     if (w.skipCompaction !== undefined) return JSON.stringify({ skip: w.skipCompaction })
@@ -198,7 +202,7 @@ export function world(on: On, w: World) {
       const text = ascii(e.init!.stdin!)
       seen.patches.push({ offset, text })
       if (w.writeExit) return result(w.writeExit, '', 'full')
-      const before = serializeTranscript(w.rows() as Row[]).length
+      const before = serializeTranscript(weighed(w.rows() as Row[], w.rate)).length
       expect(offset).toBeGreaterThanOrEqual(before) // only what the compaction wrote is patched
       expect(offset + text.length).toBeLessThanOrEqual(before + written.length)
       written = written.slice(0, offset - before) + text + written.slice(offset - before + text.length)

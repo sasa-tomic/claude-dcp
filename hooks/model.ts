@@ -24,10 +24,10 @@ export type ToolCall = {
   turn: number
 }
 export type Block = { row: number; text: string }
-/** One id tags two messages: the transcript has two writers, so no range over its ids can be resolved. */
-export class DuplicateIdError extends Error {}
 export type Index = {
   units: Map<string, Unit>
+  /** The units of each id that tags more than one message (a session written before 2026-12-23, or by two processes): no range may start or end at one. */
+  repeats: Map<string, Unit[]>
   blocks: Map<number, Block>
   calls: ToolCall[]
   currentTurn: number
@@ -59,6 +59,14 @@ export const assistantText = (row: Row): string =>
     .join('')
 
 export const isQueuedCommand = (row: Row) => row.type === 'attachment' && row.attachment?.type === 'queued_command'
+
+/** The text of a message the user sent, a prompt or one queued while a turn ran, as sent (`prompt`: what a compaction built anew). Hook
+    feedback, task notifications, subagent and plugin prompts are not. A row's `origin` does not tell: a session started inside another
+    one writes none for its user (measured on 2.1.355). */
+export function humanText(row: Row): string | null {
+  if (isQueuedCommand(row)) return row.attachment.humanTurn === true ? blockText(row.attachment.prompt) : null
+  return row.prompt ?? (row.turnOrigin === 'human' && row.isCompactSummary !== true ? promptText(row) : null)
+}
 
 /** The id carried by a hook_additional_context attachment that this plugin added to a prompt or a tool result, else null. */
 export function tagOf(row: Row): string | null {
@@ -104,11 +112,13 @@ export function indexRows(rows: readonly Row[]): Index {
   })
 
   const units = new Map<string, Unit>()
+  const repeats = new Map<string, Unit[]>()
   const blocks = new Map<number, Block>()
   const claim = (ref: string, unit: Unit) => {
-    const prior = units.get(ref)
-    if (prior) throw new DuplicateIdError(`message id ${ref} appears at rows ${prior.end} and ${unit.end}: two Claude Code processes most likely wrote this session at once (it was resumed while it still ran), so its ids are ambiguous and compress cannot work in it; tell the user`)
-    units.set(ref, unit)
+    const prior = repeats.get(ref) ?? (units.has(ref) ? [units.get(ref)!] : [])
+    if (prior.length === 0) return void units.set(ref, unit)
+    units.delete(ref)
+    repeats.set(ref, [...prior, unit])
   }
   // the prompt a prompt.submit tag closes: a typed prompt row, or a queued command (a task notification) the turn took in
   let open = -1
@@ -160,7 +170,7 @@ export function indexRows(rows: readonly Row[]): Index {
 
   // a user message a block keeps holds its id, so ids go on above it
   const keptRefs = [...blocks.values()].flatMap(b => [...b.text.matchAll(KEPT_USER_HEAD)].map(m => m[1]))
-  const refNumbers = [...units.keys(), ...keptRefs].filter(r => r.startsWith('m')).map(r => Number(r.slice(1)))
+  const refNumbers = [...units.keys(), ...repeats.keys(), ...keptRefs].filter(r => r.startsWith('m')).map(r => Number(r.slice(1)))
   const highest = Math.max(0, ...blocks.keys())
   const renumbered = new Map(repeated.map((row, k) => [row, highest + k + 1]))
   for (const [row, id] of renumbered) {
@@ -169,6 +179,7 @@ export function indexRows(rows: readonly Row[]): Index {
   }
   return {
     units,
+    repeats,
     blocks,
     calls,
     currentTurn: seenAssistant.size,

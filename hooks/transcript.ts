@@ -1,4 +1,5 @@
-import { assistantText } from './model'
+import { trailingRef } from './ids'
+import { assistantText, humanText, isQueuedCommand, promptText, tagOf } from './model'
 import type { Row } from './rows'
 
 export function parseTranscript(text: string, path: string): Row[] {
@@ -43,17 +44,33 @@ function withoutAbandoned(view: readonly Row[]): Row[] {
   return view.filter(row => !dropped.has(row.uuid))
 }
 
+/** `view` with each prompt of the user's that a compaction built anew given back, as `prompt`, its text as sent, found in the `earlier` rows by
+    its id: without it the user's own words would pass for anyone's and go with the next range. */
+function withPrompts(view: readonly Row[], earlier: readonly Row[]): Row[] {
+  const sent = new Map<string, string>()
+  let last: string | null = null
+  for (const row of earlier) {
+    if (isQueuedCommand(row) || isPrompt(row)) last = humanText(row)
+    const ref = row.attachment?.hookName === 'prompt.submit' ? tagOf(row) : null
+    if (ref !== null && last !== null) sent.set(ref, last)
+  }
+  return view.map(row => {
+    const ref = row.turnOrigin === undefined ? trailingRef(promptText(row) ?? '') : null
+    return ref !== null && sent.has(ref) ? { ...row, prompt: sent.get(ref) } : row
+  })
+}
+
 /** The rows of the conversation as it stands: those after the last compaction's boundary, all of them when there was none. Claude
-    Code's own compaction keeps the conversation's last rows where they are, before its boundary, and names them in its metadata
-    (verified on 2.1.326): they follow its summary row. */
+    Code's own compaction keeps the conversation's last rows where they are, before its boundary, and names them in its metadata: they
+    follow its summary row. `uuids` names those it wrote; `allUuids` also those it never writes (verified on 2.1.355). */
 export function sinceBoundary(rows: readonly Row[]): Row[] {
   const at = rows.findLastIndex(isBoundary)
-  const after = withoutAbandoned(rows.slice(at + 1))
+  const after = withPrompts(withoutAbandoned(rows.slice(at + 1)), rows.slice(0, at + 1))
   const preserved = at < 0 ? undefined : rows[at].compactMetadata?.preservedMessages
   if (preserved === undefined) return after
-  const kept: Row[] = rows.slice(0, at).filter(row => preserved.allUuids.includes(row.uuid))
+  const kept: Row[] = rows.slice(0, at).filter(row => preserved.uuids.includes(row.uuid))
   const anchor = after.findIndex(row => row.uuid === preserved.anchorUuid)
-  if (kept.length !== preserved.allUuids.length || anchor < 0) throw new Error(`the compaction boundary ${rows[at].uuid} names preserved rows or a summary row the transcript does not hold`)
+  if (kept.length !== preserved.uuids.length || anchor < 0) throw new Error(`the compaction boundary ${rows[at].uuid} names preserved rows or a summary row the transcript does not hold`)
   return [...after.slice(0, anchor + 1), ...kept, ...after.slice(anchor + 1)]
 }
 

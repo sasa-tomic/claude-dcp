@@ -1,6 +1,6 @@
 import { describe, expect, test } from 'claude-code/testing'
 
-import { DuplicateIdError, indexRows } from './model'
+import { indexRows } from './model'
 import { Transcript } from './rows.fixture'
 
 describe('indexRows', () => {
@@ -124,11 +124,15 @@ describe('indexRows', () => {
     expect(idx.maxBlockId).toBe(3)
   })
 
-  test('fails loudly on a duplicated tag', () => {
+  test('sets an id that tags several messages apart from the ids a range can name', () => {
     const t = new Transcript()
     t.prompt('a', 'm0001')
-    t.prompt('b', 'm0001')
-    expect(() => indexRows(t.rows)).toThrow(DuplicateIdError)
-    expect(() => indexRows(t.rows)).toThrow('m0001 appears at rows 1 and 3: two Claude Code processes')
+    t.prompt('b', 'm0002')
+    t.prompt('c', 'm0002')
+    t.prompt('d', 'm0002')
+    const idx = indexRows(t.rows)
+    expect([...idx.units.keys()]).toEqual(['m0001'])
+    expect(idx.repeats.get('m0002')).toEqual([{ start: 2, end: 3 }, { start: 4, end: 5 }, { start: 6, end: 7 }])
+    expect(idx.maxMessageRef).toBe(2)
   })
 })

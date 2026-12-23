@@ -1,14 +1,17 @@
 import { describe, expect } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { test, COMPRESS_CALL, CWD, HOME, ID, LOG, OLD, PROJECTS, SRC, STATUS, TOOL, complete, compress, hintTail, conversation, sessionFile, start, step, submit, world } from './world.fixture'
+import { test, COMPRESS_CALL, CWD, HOME, ID, LOG, OLD, PROJECTS, SRC, STATUS, TOOL, complete, compress, hintTail, conversation, sessionFile, start, step, submit, world, RATE } from './world.fixture'
 import type { World } from './world.fixture'
 import { indexRows } from './model'
 import { tagLine } from './ids'
+import { inputTokens } from './nudges'
 import { AFTER_CALL } from './prompts'
 import { emptyStats, recordFirstRequest, recordCompaction, type TurnUsage } from './stats'
 import { Transcript } from './rows.fixture'
 import { isBoundary, parseTranscript, serializeTranscript, sinceBoundary } from './transcript'
+
+const OVER = 'The conversation is over its limit at ~'
 
 describe('session.start', () => {
   test('registers the compress tool with the DCP description, schema and its schema in the tool list', async ($, on) => {
@@ -60,6 +63,30 @@ describe('session.start', () => {
     expect(results.map((r: any) => r.context.at(-1))).toEqual(['<dcp-message-id>m0002</dcp-message-id>', '<dcp-message-id>m0003</dcp-message-id>'])
   })
 
+  test('goes on after the last id given out when a reload of its code lost the count and the transcript does not hold that id yet', async ($, on) => {
+    world(on, { rows: () => conversation().rows })
+    on('state.get', () => ({ value: { value: 7, version: 1 } }))
+    const kept: unknown[] = []
+    on('state.set', (_$, e) => {
+      kept.push(e.value)
+      return { value: { isSet: true, version: 2 } }
+    })
+    await start($)
+    expect(await submit($)).toMatchObject({ context: ['<dcp-message-id>m0008</dcp-message-id>'] })
+    expect(kept).toEqual([8])
+  })
+
+  test('numbers from the resumed session when one is resumed in the running process', async ($, on) => {
+    const t = new Transcript()
+    const w: World = { rows: () => t.rows }
+    world(on, w)
+    await start($)
+    await submit($)
+    w.rows = () => conversation().rows
+    await start($)
+    expect(await submit($)).toMatchObject({ context: ['<dcp-message-id>m0004</dcp-message-id>'] })
+  })
+
   test('starts numbering at 1 for a session without a transcript yet', async ($, on) => {
     const { seen } = world(on, { rows: () => [], exists: false })
     await start($)
@@ -106,7 +133,7 @@ describe('finding the transcript', () => {
     world(on, { tokens: 110000, rows: () => conversation().rows })
     await start($)
     const { context } = await $.tool.call({ tool: 'Read', file_path: '/x' })
-    expect(context![0]).toContain('CRITICAL: the context is over the maximum limit.')
+    expect(context![0]).toContain(OVER)
   })
 
   test('follows the transcript when Claude Code moves it to another project folder mid-session', async ($, on) => {
@@ -115,7 +142,7 @@ describe('finding the transcript', () => {
     await start($)
     await $.tool.call({ tool: 'Read', file_path: '/x' })
     w.folder = '-work-proj--claude-worktrees-wt'
-    expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain('context over max')
+    expect((await $.classic.Stop({ stop_hook_active: false })).block).toContain(OVER)
     expect(seen.toasts).toEqual([])
   })
 
@@ -123,14 +150,14 @@ describe('finding the transcript', () => {
     world(on, { tokens: 110000, rows: () => conversation().rows, env: { OS: 'Windows_NT', USERPROFILE: HOME, HOME: '/c/Users/u', SystemRoot: 'C:\\Windows' } })
     await start($)
     const { context } = await $.tool.call({ tool: 'Read', file_path: '/x' })
-    expect(context![0]).toContain('CRITICAL: the context is over the maximum limit.')
+    expect(context![0]).toContain(OVER)
   })
 
   test('looks in CLAUDE_CONFIG_DIR when it is set, as Claude Code does', async ($, on) => {
     world(on, { tokens: 110000, rows: () => conversation().rows, env: { CLAUDE_CONFIG_DIR: `${HOME}/.claude`, HOME: '/elsewhere' } })
     await start($)
     const { context } = await $.tool.call({ tool: 'Read', file_path: '/x' })
-    expect(context![0]).toContain('CRITICAL: the context is over the maximum limit.')
+    expect(context![0]).toContain(OVER)
   })
 
   test('reports loudly when the home folder variable is unset', async ($, on) => {
@@ -223,6 +250,9 @@ describe('prompt.submit', () => {
   })
 })
 
+/** The stats of a session whose last compaction wrote `copied` rows and has not seen its first request. */
+const awaitingFirst = (copied: number) => JSON.stringify(recordCompaction(emptyStats(), { before: 5000, estimated: 1, copied, gone: [] }))
+
 describe('tool.call tagging and nudges', () => {
   test('adds the next message id tag to a tool result as hidden context', async ($, on) => {
     world(on, { tokens: 100, rows: () => conversation().rows })
@@ -250,8 +280,8 @@ describe('tool.call tagging and nudges', () => {
     const contexts = []
     for (let i = 0; i < 6; i++) contexts.push((await $.tool.call({ tool: 'Read', file_path: '/x' })).context!)
     expect(contexts.map(c => c.length)).toEqual([2, 1, 1, 1, 1, 2])
-    expect(contexts[0][0]).toContain('CRITICAL: the context is over the maximum limit.')
-    expect(contexts[0][0]).toContain('You MUST call mcp__dcp__compress now')
+    expect(contexts[0][0]).toContain(OVER)
+    expect(contexts[0][0]).toMatch(/call mcp__dcp__compress once, dropping at least ~[\d.]+k of closed work, oldest first/)
     expect(contexts[0][0]).toContain('- m0001..m0003 ')
     expect(contexts[1][0]).toMatch(/^<dcp-message-id>/)
   })
@@ -278,9 +308,17 @@ describe('tool.call tagging and nudges', () => {
   })
 
   test('sends no nudge while the engine still counts the old session: the last compaction has not seen its first request', async ($, on) => {
-    world(on, { tokens: 110000, rows: () => conversation().rows, texts: { [sessionFile(ID, 'stats')]: JSON.stringify(recordCompaction(emptyStats(), { before: 1, estimated: 1, copied: 1, gone: [] })) } })
+    world(on, { tokens: 110000, rows: () => conversation().rows, texts: { [sessionFile(ID, 'stats')]: awaitingFirst(100) } })
     await start($)
     expect((await $.tool.call({ tool: 'Read', file_path: '/x' })).context).toHaveLength(1)
+  })
+
+  test('nudges within the turn that follows a compaction, however long it runs: its first answered request settles the compaction', async ($, on) => {
+    const { seen } = world(on, { tokens: 110000, rows: () => conversation().rows, texts: { [sessionFile(ID, 'stats')]: awaitingFirst(3) } })
+    await start($)
+    expect((await $.tool.call({ tool: 'Read', file_path: '/x' })).context![0]).toContain(OVER)
+    const first = RATE * inputTokens(conversation().rows.slice(3).find(r => r.message?.usage !== undefined)!.message.usage) // beyond the 3 rows the compaction wrote
+    expect(JSON.parse(seen.writes[sessionFile(ID, 'stats')]!).segments[1]).toMatchObject({ first, removed: 5000 - first })
   })
 
   test('sends no nudge while the conversation has no two answered requests to size its messages by', async ($, on) => {
@@ -292,23 +330,19 @@ describe('tool.call tagging and nudges', () => {
     expect((await $.tool.call({ tool: 'Read', file_path: '/x' })).context).toHaveLength(1)
   })
 
-  test('between the limits, sends the iteration nudge from the 8th result of a turn on, every nudgeFrequency results', async ($, on) => {
-    world(on, { tokens: 40000, rows: () => conversation().rows })
-    await start($)
-    const contexts = []
-    for (let i = 0; i < 20; i++) contexts.push((await $.tool.call({ tool: 'Read', file_path: '/x' })).context!)
-    expect(contexts.map(c => c.length)).toEqual([...Array(7).fill(1), 2, 1, 1, 1, 1, 2, 1, 1, 1, 1, 2, 1, 1])
-    expect(contexts[7][0]).toContain('working for a while since the last user message')
-    await submit($)
-    expect((await $.tool.call({ tool: 'Read', file_path: '/x' })).context).toHaveLength(1)
-  })
-
-  test('under the min limit, sends no nudge however many results followed the prompt', async ($, on) => {
-    world(on, { tokens: 20000, rows: () => conversation().rows })
+  test('under the max limit, sends no nudge however many results followed the prompt', async ($, on) => {
+    world(on, { tokens: 60000, rows: () => conversation().rows })
     await start($)
     const counts = []
     for (let i = 0; i < 20; i++) counts.push((await $.tool.call({ tool: 'Read', file_path: '/x' })).context!.length)
     expect(counts).toEqual(Array(20).fill(1))
+  })
+
+  test('a context over the max only by what no compaction removes brings no nudge and holds no stop back', async ($, on) => {
+    world(on, { tokens: 110000, rate: 1, rows: () => conversation().rows })
+    await start($)
+    expect((await $.tool.call({ tool: 'Read', file_path: '/x' })).context).toHaveLength(1)
+    expect((await $.classic.Stop({ stop_hook_active: false })).block).toBeUndefined()
   })
 
   test('sends no nudge while a queued compression waits for the next request, which applies it', async ($, on) => {
@@ -330,12 +364,14 @@ describe('compress tool', () => {
     expect(r.context).toEqual(['<dcp-message-id>m0004</dcp-message-id>'])
   })
 
-  test('denies a compress in a transcript where one id tags two messages, with the cause, instead of failing the hook', async ($, on) => {
+  test('an id that tags two messages is refused as the edge of a range and compressed inside one', async ($, on) => {
     const t = conversation()
     t.prompt('again', 'm0003')
+    t.prompt('later', 'm0004')
     world(on, { tokens: 100, rows: () => t.rows })
     await start($)
-    expect((await compress($, range('m0001', 'm0002'))).deny).toMatch(/^message id m0003 appears at rows \d+ and \d+: two Claude Code processes/)
+    expect((await compress($, range('m0001', 'm0003'))).deny).toBe('endId m0003 tags 2 messages; use the ID just before or after it')
+    expect((await compress($, range('m0001', 'm0004'))).result).toMatch(/^Queued 6 messages for compression\./)
   })
 
   test('denies an invalid range with the DCP error so the model can retry', async ($, on) => {
@@ -405,7 +441,7 @@ describe('mid-turn apply', () => {
     expect(seen.compactions).toEqual([]) // the transcript holds the turn's last results only once it ended
     await aborted($)
     expect(seen.compactions).toHaveLength(1)
-    expect(seen.prompts).toEqual([expect.stringMatching(/^<dcp-system-reminder>\nCompressions applied \(~\d+ removed\)/)])
+    expect(seen.prompts).toEqual([expect.stringMatching(/^<dcp-system-reminder>Compressions applied \(~\d+\.\dk removed\)/)])
     expect(seen.origins).toEqual([expect.objectContaining({ asUser: true })])
     expect(await step($, 2)).toMatchObject({ answer: 'model answer' }) // stopped once: the next request goes out
   })
@@ -457,7 +493,7 @@ describe('mid-turn apply', () => {
     expect(seen.compactions).toHaveLength(0)
   })
 
-  test('sends the request as usual when the compaction would not pay for its cache rewrite', async ($, on) => {
+  test('sends the request as usual when the compaction would remove too little', async ($, on) => {
     const t = withCall()
     t.text('x'.repeat(20000))
     const { seen } = world(on, { tokens: 100, rows: () => t.rows })
@@ -468,7 +504,7 @@ describe('mid-turn apply', () => {
     expect(seen.writes[LOG]).toContain('compaction waits')
   })
 
-  test('stops for a compaction that pays before the conversation has two answered requests to measure its rate on', async ($, on) => {
+  test('sends the request as usual before the conversation has two answered requests to measure its rate on', async ($, on) => {
     const t = new Transcript()
     t.prompt('goal', 'm0001')
     t.call('Read', { file_path: '/a' }, { ref: 'm0002', output: 'A'.repeat(4000) })
@@ -476,7 +512,8 @@ describe('mid-turn apply', () => {
     await start($)
     await compress($, [{ startId: 'm0002', endId: 'm0002' }])
     await step($)
-    expect(seen.aborts).toHaveLength(1)
+    expect(seen.aborts).toEqual([])
+    expect(seen.writes[LOG]).toContain('of a conversation not sized yet')
   })
 
   test('leaves requests alone without a queued compression and in subagents', async ($, on) => {
@@ -558,6 +595,8 @@ describe('turn.complete', () => {
     await complete($)
     expect(seen.toasts.at(-1)).toMatch(/^dcp: could not repair the transcript .+ at byte \d+: exit 1, full$/)
     expect(seen.writes[sessionFile(ID, 'queue')]).toBe('[]')
+    const later = await ($.ui.render as any)({ surface: 'terminal', component: 'UserMessage', requestId: 'later', props: { text: 'x', isExpanded: false, origin: { kind: 'composer' } } })
+    expect(later.props?.display).not.toBe('none')
   })
 
   test("leaves out the rows Claude Code hands no compaction (a Stop hook's feedback), dropping those in a range", async ($, on) => {
@@ -589,6 +628,25 @@ describe('turn.complete', () => {
     return t
   }
 
+  test("the user's prompt outlives a second compaction over it, after the first built its message anew", async ($, on) => {
+    const t = new Transcript()
+    t.prompt('build X', 'm0001', 'human')
+    t.rows.splice(1, 0, { type: 'attachment', uuid: 'env1', attachment: { type: 'environment' }, rendered: [] }) // supplied anew: its message is built anew
+    t.call('Read', { file_path: '/a' }, { ref: 'm0002', output: 'A'.repeat(4000) })
+    t.call('Bash', { command: 'ls' }, { ref: 'm0003', output: 'B'.repeat(4000) })
+    t.text('all done')
+    const { seen } = world(on, { tokens: 100, rows: () => t.rows })
+    await start($)
+    for (const [startId, endId] of [['m0002', 'm0003'], ['m0001', 'b1']]) {
+      await ($ as any).command.run({ command: 'dcp-prune', args: '' })
+      await compress($, [{ startId, endId }])
+      await complete($)
+    }
+    expect(seen.compactions).toHaveLength(2)
+    expect(seen.compactions[0]![0]).not.toHaveProperty('handle') // built anew
+    expect(seen.compactions[1]![0]!.text).toContain('### User message m0001\nbuild X')
+  })
+
   test('writes the outputs a range saves into dcp-outputs, named in its block', async ($, on) => {
     const t = bigConversation()
     const { seen } = world(on, { tokens: 100, rows: () => t.rows })
@@ -605,46 +663,48 @@ describe('turn.complete', () => {
     const { seen } = await queued($, on, () => bigConversation().rows)
     await complete($)
     expect(seen.toasts).toHaveLength(1)
-    expect(seen.toasts[0]).toMatch(/^dcp: compressed 1 range\(s\), pruned 0 tool call\(s\): ~2\.\dk removed \(estimated\)$/)
-    expect(await hintTail($, seen)).toMatch(/^dcp: compressed ~2\.\dk \(estimate\)$/)
+    expect(seen.toasts[0]).toMatch(/^dcp: compressed 1 range\(s\), pruned 0 tool call\(s\): ~\d\.\dM removed \(estimated\)$/)
+    expect(await hintTail($, seen)).toMatch(/^dcp: compressed ~\d\.\dM \(estimate\)$/)
     expect(`dcp: ${seen.writes[STATUS]}`).toBe(await hintTail($, seen))
-    expect(seen.writes[LOG]).toMatch(/~2\.\dk removed \(estimated; measured at the next reply\), cache rewrite ~\d+/)
+    expect(seen.writes[LOG]).toMatch(/~\d\.\dM removed \(estimated; measured at the next reply\), cache rewrite ~[\d.]+[kM]?/)
   })
 
-  test('a compaction that would remove far less than it makes the cache rewrite waits, queue and all', async ($, on) => {
+  test('a compaction waits, queue and all, until it removes the max less the min', async ($, on) => {
     const t = tailHeavy()
-    const { seen } = world(on, { tokens: 100, rows: () => t.rows })
+    const { seen } = world(on, { tokens: 100, rate: 100, rows: () => t.rows })
     await start($)
     await compress($, [{ startId: 'm0002', endId: 'm0002' }])
     await complete($)
     expect(seen.compactions).toEqual([])
-    expect(seen.writes[LOG]).toMatch(/compaction waits: it would remove ~\d+ and make the cache rewrite ~2\.\dk \(minRemovedShare 0\.5\)/)
-    expect(seen.writes[LOG]).toContain('compaction skipped: dcp: the queued compression does not pay for its cache rewrite yet')
+    expect(seen.writes[LOG]).toMatch(/compaction waits: it would remove ~[\d.]+k? of ~2\d\d\.\dk \(runs over ~70\.0k, removing at least ~40\.0k\)/)
+    expect(seen.writes[LOG]).toContain('compaction skipped: dcp: the queued compression does not remove enough yet')
     await compress($, [{ startId: 'm0003', endId: 'm0003' }])
     await complete($)
     expect(seen.compactions).toHaveLength(1)
   })
 
-  test('a compaction of a conversation with no rate to turn characters into tokens yet is made and sized in characters', async ($, on) => {
+  test('a conversation under the max is not compacted, whatever share of it the queue would remove', async ($, on) => {
+    const t = tailHeavy()
+    const { seen } = world(on, { tokens: 100, rate: 30, rows: () => t.rows })
+    await start($)
+    await compress($, [{ startId: 'm0003', endId: 'm0003' }])
+    await complete($)
+    expect(seen.compactions).toEqual([])
+    expect(seen.writes[LOG]).toContain('compaction waits')
+  })
+
+  test('a compaction /dcp-prune forces on a conversation with no rate yet is sized in characters', async ($, on) => {
     const t = new Transcript()
     t.prompt('goal '.repeat(400), 'm0001')
     t.text('all done')
     const { seen } = world(on, { tokens: 100, rows: () => t.rows })
     await start($)
+    await ($ as any).command.run({ command: 'dcp-prune', args: '' })
     await compress($, [{ startId: 'm0001', endId: 'm0001' }])
     await complete($)
     expect(seen.toasts[0]).toMatch(/: \d+ characters removed \(estimated\)$/)
     expect(await hintTail($, seen)).toMatch(/^dcp: compressed \d+ characters \(estimate\)$/)
     expect(JSON.parse(seen.writes[sessionFile(ID, 'stats')]!).segments.at(-1)).not.toHaveProperty('estimated')
-  })
-
-  test('a compaction over the max limit is made however little it removes', async ($, on) => {
-    const t = tailHeavy()
-    const { seen } = world(on, { tokens: 110000, rows: () => t.rows })
-    await start($)
-    await compress($, [{ startId: 'm0002', endId: 'm0002' }])
-    await complete($)
-    expect(seen.compactions).toHaveLength(1)
   })
 
   const answered = (usage: Partial<TurnUsage>) => ({ type: 'assistant', uuid: 'new1', parentUuid: null, sessionId: 's', message: { id: 'new', role: 'assistant', content: [{ type: 'text', text: 'hi' }], usage } })
@@ -734,12 +794,29 @@ describe('turn.complete', () => {
 })
 
 describe('session.compact', () => {
+  test('a compaction dcp asked for before it was reloaded is skipped, the queue kept, instead of summarized by Claude Code', async ($, on) => {
+    const { seen } = world(on, { tokens: 100, rows: () => conversation().rows, texts: { '/world/compact-in.json': '[]' } })
+    await start($)
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
+    const queued = seen.writes[sessionFile(ID, 'queue')]
+    expect(await $.session.compact({ trigger: 'plugin', instructions: 'dcp: apply the queued compressions' } as any)).toEqual({ skip: 'dcp was reloaded while it compacted; the queue waits for the next turn end' })
+    expect(seen.writes[sessionFile(ID, 'queue')]).toBe(queued)
+  })
+
   test('a compaction dcp did not start (/compact, the engine\'s threshold) drops the queue, whose ranges it no longer matches', async ($, on) => {
     const { seen } = world(on, { tokens: 100, rows: () => conversation().rows })
     await start($)
     await compress($, [{ startId: 'm0002', endId: 'm0003' }])
     await $.session.compact({ trigger: 'manual' } as any)
     expect(seen.writes[sessionFile(ID, 'queue')]).toBe('[]')
+  })
+
+  test('a compaction dcp did not start leaves one that still waits for its first request unmeasured: its rows are gone', async ($, on) => {
+    world(on, { tokens: 100, rows: () => conversation().rows, texts: { [sessionFile(ID, 'stats')]: awaitingFirst(100) } })
+    await start($)
+    await $.session.compact({ trigger: 'auto' } as any)
+    await complete($, 'all done', { input_tokens: 1, output_tokens: 1, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 })
+    expect((await ($ as any).command.run({ command: 'dcp-stats', args: '' })).text).toContain('2. 1 turn · 100 → 100 (peak 100) · compaction not measured: Claude Code compacted before its first request')
   })
 
   test("a subagent's compaction leaves the queue alone", async ($, on) => {
@@ -804,9 +881,9 @@ describe('/dcp-prune', () => {
     expect(seen.aborts).toEqual([])
   })
 
-  test('compacts although it would remove far less than it makes the cache rewrite, once', async ($, on) => {
+  test('compacts although it would remove less than the limits ask, once', async ($, on) => {
     const t = tailHeavy()
-    const { clock, seen } = world(on, { tokens: 100, rows: () => t.rows })
+    const { clock, seen } = world(on, { tokens: 100, rate: 100, rows: () => t.rows })
     await start($)
     await prune($)
     await compress($, [{ startId: 'm0002', endId: 'm0002' }])
@@ -823,7 +900,7 @@ describe('/dcp-prune', () => {
 
   test('a prune that queued nothing does not make a later, smaller compress skip the check', async ($, on) => {
     const t = tailHeavy()
-    const { clock, seen } = world(on, { tokens: 100, rows: () => t.rows })
+    const { clock, seen } = world(on, { tokens: 100, rate: 100, rows: () => t.rows })
     await start($)
     await prune($)
     await complete($)
@@ -843,19 +920,8 @@ describe('classic.Stop', () => {
     return w
   }
 
-  test('under the min limit, holds the stop back once with the drop prompt: dead stretches only', async ($, on) => {
-    await toolTurn($, on, 20000)
-    const { block } = await stop($)
-    expect(block).toContain('DROP')
-    expect(block).toContain('mcp__dcp__compress')
-    expect(block).toContain('- m0001..m0003 ')
-    expect(block).toContain(AFTER_CALL)
-    expect(block).not.toContain('verbatim')
-    expect(block).not.toContain('context over max')
-  })
-
   test('a compress made after the hold-back compacts at the turn end: the turn is not stopped, nothing is asked to continue', async ($, on) => {
-    const { clock, seen } = await toolTurn($, on, 30000)
+    const { clock, seen } = await toolTurn($, on, 110000)
     await stop($)
     await compress($, [{ startId: 'm0001', endId: 'm0003' }])
     expect(await step($)).toMatchObject({ answer: 'model answer' })
@@ -866,19 +932,17 @@ describe('classic.Stop', () => {
     expect(seen.prompts).toEqual([])
   })
 
-  test('from the min limit up, asks to drop the largest closed chunks too', async ($, on) => {
-    await toolTurn($, on, 50000)
-    const { block } = await stop($)
-    expect(block).toContain('context over min')
-    expect(block).toContain('the largest closed chunks')
-    expect(block).not.toContain('DROP')
-  })
-
-  test('above the max limit, asks to be very aggressive', async ($, on) => {
+  test('over the max limit, holds the stop back with how much to drop and the ranges to choose from', async ($, on) => {
     await toolTurn($, on, 150001)
     const { block } = await stop($)
-    expect(block).toContain('context over max')
-    expect(block).toContain('keeping the messages they do')
+    expect(block).toMatch(/^End of turn\. The conversation is over its limit at ~[\d.]+k: call mcp__dcp__compress once, dropping at least ~/)
+    expect(block).toContain('- m0001..m0003 ')
+    expect(block).toContain(AFTER_CALL)
+  })
+
+  test('at the max limit, lets the stop through', async ($, on) => {
+    await toolTurn($, on, 70000)
+    expect((await stop($)).block).toBeUndefined()
   })
 
   test('lets the stop through while the conversation has no two answered requests to size its messages by', async ($, on) => {
@@ -893,7 +957,7 @@ describe('classic.Stop', () => {
   })
 
   test('lets the stop through while the engine still counts the old session: the last compaction has not seen its first request', async ($, on) => {
-    await toolTurn($, on, 160000, { [sessionFile(ID, 'stats')]: JSON.stringify(recordCompaction(emptyStats(), { before: 1, estimated: 1, copied: 1, gone: [] })) })
+    await toolTurn($, on, 160000, { [sessionFile(ID, 'stats')]: awaitingFirst(100) })
     expect((await stop($)).block).toBeUndefined()
   })
 
@@ -903,7 +967,7 @@ describe('classic.Stop', () => {
     expect((await stop($)).block).toBeUndefined()
     await submit($)
     await $.tool.call({ tool: 'Read', file_path: '/x' })
-    expect((await stop($)).block).toContain('context over max')
+    expect((await stop($)).block).toContain(OVER)
   })
 
   test('lets the stop through when the hook already held it back once', async ($, on) => {
@@ -916,13 +980,6 @@ describe('classic.Stop', () => {
     await start($)
     await submit($)
     expect((await stop($)).block).toBeUndefined()
-  })
-
-  test('still asks without tool results when the context is over the min limit', async ($, on) => {
-    world(on, { tokens: 50000, rows: () => conversation().rows })
-    await start($)
-    await submit($)
-    expect((await stop($)).block).toContain('context over min')
   })
 
   test('lets the stop through when the model has already queued a compression this turn', async ($, on) => {
@@ -946,7 +1003,7 @@ describe('classic.Stop', () => {
   })
 
   test('reports a failure to read the transcript, and the stop goes through', async ($, on) => {
-    const w: World = { tokens: 30000, rows: () => conversation().rows }
+    const w: World = { tokens: 110000, rows: () => conversation().rows }
     const { seen } = world(on, w)
     await start($)
     await $.tool.call({ tool: 'Read', file_path: '/x' })
@@ -957,8 +1014,39 @@ describe('classic.Stop', () => {
 })
 
 describe('ui.render UserMessage', () => {
-  const render = ($: any, text: string, isExpanded = false) =>
-    $.ui.render({ surface: 'terminal', component: 'UserMessage', requestId: 'u1', props: { text, origin: { kind: 'unclassified' }, isExpanded } })
+  const render = ($: any, text: string, isExpanded = false, kind = 'unclassified') =>
+    $.ui.render({ surface: 'terminal', component: 'UserMessage', requestId: 'u1', props: { text, origin: { kind }, isExpanded } })
+  const injected = '<system-reminder>\nauto mode\n</system-reminder>\n<dcp-system-reminder>\nContinue.\n</dcp-system-reminder>\n<dcp-message-id>m0016</dcp-message-id>'
+
+  test('draws nothing for a message that only holds reminders and an id, and the rest of one that says more', async ($, on) => {
+    const { seen } = world(on, { rows: () => [] })
+    await start($)
+    expect(await render($, injected)).toMatchObject({ type: 'Box', props: { display: 'none' }, children: [] })
+    await render($, `the ask\n${injected}`)
+    expect(seen.rendered.map(p => p.text)).toEqual(['the ask'])
+  })
+
+  test('draws no copy of the messages a compaction wrote, whatever its id says of the block, and all of them when expanded', async ($, on) => {
+    const { seen, transcript } = world(on, { tokens: 100, rows: () => conversation().rows })
+    await start($)
+    await compress($, [{ startId: 'm0002', endId: 'm0003' }])
+    await complete($)
+    const copy = sinceBoundary(transcript()).find(r => r.type === 'assistant')!.uuid
+    const draw = (component: string, requestId: string, isExpanded = false) => ($.ui.render as any)({ surface: 'terminal', component, requestId, props: { text: 'x', isExpanded, origin: { kind: 'unclassified' } } })
+    for (const [component, id] of [['AssistantMessage', copy], ['ToolGroup', `collapsed-${copy}`], ['UserMessage', copy]]) expect(await draw(component!, id!)).toMatchObject({ props: { display: 'none' } })
+    expect(seen.rendered.filter(p => p.text === 'x')).toEqual([])
+    await draw('UserMessage', copy, true)
+    await draw('AssistantMessage', 'another')
+    expect(seen.rendered.filter(p => p.text === 'x')).toHaveLength(2)
+  })
+
+  test('draws reminders when expanded, and those in a prompt the user sent, whose words they are', async ($, on) => {
+    const { seen } = world(on, { rows: () => [] })
+    await start($)
+    await render($, injected, true)
+    await render($, injected, false, 'composer')
+    expect(seen.rendered.map(p => p.text)).toEqual([injected, injected])
+  })
 
   test('folds a compressed block to one dim line naming it and its size', async ($, on) => {
     world(on, { rows: () => [] })

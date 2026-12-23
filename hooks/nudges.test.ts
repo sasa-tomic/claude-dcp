@@ -76,6 +76,12 @@ describe('tokensPerChar', () => {
     expect(answeredRequests(rows).map(r => [r.first, r.usage.output_tokens])).toEqual([[1, 60], [5, 5]])
   })
 
+  test('leaves out the answers a compaction copied, whose usage Claude Code sets to zero: they would pull the median to 0', () => {
+    const zeroed = (id: string) => ({ type: 'assistant', message: { id, model: 'm', content: [{ type: 'text', text: 'a' }], usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } } })
+    const rows = [zeroed('x'), result(98), zeroed('y'), result(98), zeroed('z'), result(98), answer('a', 1000, 50), result(998), answer('b', 1450, 30)]
+    expect(tokensPerChar(rows)).toBe(rate(rows, 6, 8, 450))
+  })
+
   test('is undefined when there is nothing to measure', () => {
     expect(tokensPerChar([])).toBeUndefined()
     expect(tokensPerChar([answer('a', 1000, 50)])).toBeUndefined()

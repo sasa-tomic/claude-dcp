@@ -4,7 +4,8 @@ import { approxTokens, formatTokens, inputTokens } from './nudges'
 export type TurnUsage = { input_tokens: number; output_tokens: number; cache_read_input_tokens: number; cache_creation_input_tokens: number }
 
 /** The turns between two compactions. `before` is the context of the last request before the compaction, `first` that of the first request after it,
-    and `removed` their difference. Until that first request is seen (`copied` is set), the compaction's own size is only `estimated`, if the conversation had a rate to estimate it by. */
+    and `removed` their difference. Until that first request is seen (`copied` is set), the compaction's own size is only `estimated`, if the conversation had a rate to estimate it by.
+    Without a `before`, the compaction was never measured (see leaveUnmeasured). */
 export type Segment = {
   removed: number
   before?: number
@@ -70,6 +71,14 @@ export function recordFirstRequest(stats: Stats, request: TurnUsage): Stats {
   return { ...stats, segments: [...stats.segments.slice(0, -1), { ...rest, first, removed: last.before - first, rewritten: request.cache_creation_input_tokens }] }
 }
 
+/** Gives up on a compaction still waiting for its first request when Claude Code compacts over it: the rows that request follows are gone. */
+export function leaveUnmeasured(stats: Stats): Stats {
+  if (!isAwaitingFirst(stats)) return stats
+  const { before: _before, estimated: _estimated, copied: _copied, ...rest } = stats.segments.at(-1)!
+
+  return { ...stats, segments: [...stats.segments.slice(0, -1), rest] }
+}
+
 /** Counts a call that repeats one compressed away earlier. */
 export const recordCall = (stats: Stats, hash: string): Stats => (stats.gone.includes(hash) ? { ...stats, refetches: stats.refetches + 1 } : stats)
 
@@ -95,9 +104,9 @@ export function renderStats(stats: Stats): string {
     'Context per segment, first → last turn (peak), then what the compaction that opened it did:',
     ...stats.segments.map((s, i) => {
       if (i === 0) return s.turns === 0 ? '1. no turn yet' : `1. ${plural(s.turns, 'turn')} · ${formatTokens(s.first)} → ${formatTokens(s.last)} (peak ${formatTokens(s.peak)})`
-      const made = s.copied === undefined ? `compaction removed ${formatTokens(s.removed)} of ${formatTokens(s.before!)}, its first request wrote ${formatTokens(s.rewritten)} to the cache` : `compaction ${s.estimated === undefined ? 'not estimated' : `estimated at ${approxTokens(s.estimated)}`}, not measured until its first request`
+      const made = s.copied === undefined ? s.before === undefined ? 'compaction not measured: Claude Code compacted before its first request' : `compaction removed ${formatTokens(s.removed)} of ${formatTokens(s.before)}, its first request wrote ${formatTokens(s.rewritten)} to the cache` : `compaction ${s.estimated === undefined ? 'not estimated' : `estimated at ${approxTokens(s.estimated)}`}, not measured until its first request`
 
-      return s.turns === 0 && s.copied !== undefined ? `${i + 1}. ${made}` : `${i + 1}. ${plural(s.turns, 'turn')} · ${formatTokens(s.first)} → ${formatTokens(s.last)} (peak ${formatTokens(s.peak)}) · ${made}`
+      return s.turns === 0 ? `${i + 1}. ${made}` : `${i + 1}. ${plural(s.turns, 'turn')} · ${formatTokens(s.first)} → ${formatTokens(s.last)} (peak ${formatTokens(s.peak)}) · ${made}`
     }),
     '',
     `Billed tokens: ${formatTokens(total('uncached'))} uncached · ${formatTokens(total('written'))} cache writes · ${formatTokens(total('read'))} cache reads · ${formatTokens(total('output'))} output.`,

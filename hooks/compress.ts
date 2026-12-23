@@ -1,5 +1,5 @@
 import { parseRef } from './ids'
-import { type Block, type Index, KEPT_USER_HEAD, SYNTHETIC_MODEL, type Unit, assistantText, blockText, isQueuedCommand, promptText } from './model'
+import { type Block, type Index, KEPT_USER_HEAD, SYNTHETIC_MODEL, type Unit, assistantText, humanText, promptText } from './model'
 import { isProtected } from './protected'
 import type { Row } from './rows'
 
@@ -84,12 +84,6 @@ export function keptOf(text: string, row: number): Kept[] {
     .map(text => keptItem(text, row))
 }
 
-/** The text of a message the user typed: a prompt, or one queued while a turn ran. Hook feedback, task notifications, subagent and plugin prompts are not. */
-export function humanText(row: Row): string | null {
-  if (isQueuedCommand(row)) return row.attachment.origin?.kind === 'human' ? blockText(row.attachment.prompt) : null
-  return row.origin?.kind === 'human' ? promptText(row) : null
-}
-
 const ENTRY_FIELDS = ['startId', 'endId', 'save', 'drop']
 
 function checkArgs(args: CompressArgs): void {
@@ -111,6 +105,7 @@ function locate(idx: Index, entry: Entry): { from: Edge; to: Edge } {
   const edge = (name: 'startId' | 'endId'): Edge | undefined => {
     const parsed = parseRef(entry[name])
     if (!parsed) return void issues.push(`${name} "${entry[name]}" is not an ID (use mNNNN or bN)`)
+    if (idx.repeats.has(parsed.ref)) return void issues.push(`${name} ${parsed.ref} tags ${idx.repeats.get(parsed.ref)!.length} messages; use the ID just before or after it`)
     const unit = idx.units.get(parsed.ref)
     if (!unit) return void issues.push(`${name} ${parsed.ref} ${UNKNOWN_ID}; use an ID you can see`)
     return { ref: parsed.ref, unit }
@@ -132,7 +127,7 @@ function messageSpan(rows: readonly Row[], i: number): [number, number] {
 
 /** Grows `s..e` until it holds whole assistant messages and, for every tool call touching it, the call, its result and the result's id tag. */
 function closeRange(rows: readonly Row[], idx: Index, s: number, e: number): [number, number] {
-  const tagRow = new Map([...idx.units.values()].flatMap(u => (u.call ? [[u.call, u.end] as const] : [])))
+  const tagRow = new Map([...idx.units.values(), ...[...idx.repeats.values()].flat()].flatMap(u => (u.call ? [[u.call, u.end] as const] : [])))
   const calls = idx.calls
     .filter(c => c.resultRow !== undefined)
     .map(c => ({ first: messageSpan(rows, c.useRow)[0], uses: c.useRow, result: c.resultRow!, last: tagRow.get(c) ?? c.resultRow! }))

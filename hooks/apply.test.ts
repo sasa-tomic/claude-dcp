@@ -1,7 +1,7 @@
 import { describe, expect, test } from 'claude-code/testing'
 import type { SessionMessage } from 'claude-code'
 
-import { compactionMessages, freshMessageId, planCompaction, repairPatches, wrapBlock } from './apply'
+import { compactionMessages, freshMessageId, planCompaction, repairPatches, wrapBlock, isTurnRunning, isMessage } from './apply'
 import { type Plan } from './compress'
 import { tagLine } from './ids'
 import { indexRows } from './model'
@@ -192,5 +192,21 @@ describe('repairPatches', () => {
     expect(() => repairPatches(lines, before, () => 'x')).toThrow(`row ${U(6)} after the compaction points at ${U(1)} before it, and is no tool result whose call it kept`)
     const twice = [row({ parentUuid: U(3), type: 'assistant', uuid: U(4), message: { id: OLD, content: [{ type: 'tool_use', id: OLD }] } })]
     expect(() => repairPatches(twice, before, () => 'x')).toThrow(`expected "id":"${OLD}" once in a transcript row`)
+  })
+})
+
+describe('isTurnRunning', () => {
+  test("knows the engine's refusal while a turn runs from any other failure", () => {
+    expect(isTurnRunning(new Error('dcp: $.session.compact: a turn is running (72ba91ff-6c91-432c-94db-22b9fea126ce); the conversation compacts between turns, so call it from turn.complete or later'))).toBe(true)
+    expect(isTurnRunning(new Error('dcp: $.session.compact: aborted'))).toBe(false)
+  })
+})
+
+describe('isMessage', () => {
+  test("counts the summary of Claude Code's own compaction, which it hands over although it only shows it in the transcript", () => {
+    const row = { type: 'user', message: { role: 'user', content: 'x' }, isVisibleInTranscriptOnly: true }
+    expect(isMessage({ ...row, isCompactSummary: true })).toBe(true)
+    expect(isMessage(row)).toBe(false)
+    expect(isMessage({ ...row, isVisibleInTranscriptOnly: false, isMeta: true })).toBe(false)
   })
 })
