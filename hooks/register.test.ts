@@ -5,6 +5,7 @@ import { test, COMPRESS_CALL, CWD, HOME, ID, LOG, OLD, PROJECTS, SRC, STATUS, TO
 import type { World } from './world.fixture'
 import { indexRows } from './model'
 import { tagLine } from './ids'
+import { COMPRESS_REPLY } from './compress'
 import { inputTokens } from './nudges'
 import { AFTER_CALL, CONTINUE_PROMPT } from './prompts'
 import { emptyStats, recordFirstRequest, recordCompaction, type TurnUsage } from './stats'
@@ -1250,6 +1251,17 @@ describe('ui.render ToolUse and ToolResult', () => {
   }
 })
 
+describe('ui.render AssistantMessage', () => {
+  test('draws no one-word reply to a compress call, and every other text', async ($, on) => {
+    const { seen } = world(on, { rows: () => [] })
+    const draw = (text: string) => ($.ui.render as any)({ surface: 'terminal', component: 'AssistantMessage', requestId: 'a1', props: { text, isFirstOfReply: true } })
+    for (const reply of [COMPRESS_REPLY, `${COMPRESS_REPLY}.\n`]) expect(await draw(reply)).toMatchObject({ props: { display: 'none' } })
+    expect(seen.rendered).toEqual([])
+    await draw('Compressed') // may answer a question of the user's
+    expect(seen.rendered.map(p => p.text)).toEqual(['Compressed'])
+  })
+})
+
 describe('ui.render Spinner', () => {
   test('stands under a screen of blank rows while a compaction runs, in a terminal that scrolls', async ($, on) => {
     const t = conversation()
@@ -1285,20 +1297,24 @@ describe('ui.render UserMessage', () => {
     const t = conversation()
     t.call('Read', { file_path: '/b' }, { id: 'toolu_kept', output: 'CCC' })
     t.text('all done')
-    const { seen, transcript } = world(on, { tokens: 100, rows: () => t.rows })
+    t.rows.push({ type: 'attachment', uuid: 'waiting', attachment: { type: 'queued_command', prompt: 'and that' }, rendered: [] }) // typed while the last call ran
+    const { seen, transcript } = world(on, { tokens: 100, rows: () => t.rows, appended: [{ type: 'user', uuid: 'later', message: { role: 'user', content: 'x' } }, { type: 'attachment', uuid: 'later-file', attachment: { type: 'queued_command' }, rendered: [] }] })
     await start($)
     await compress($, [{ startId: 'm0002', endId: 'm0003' }])
     await complete($)
     const copy = sinceBoundary(transcript()).find(r => r.type === 'assistant')!.uuid
+    const waiting = sinceBoundary(transcript()).find(r => r.attachment?.prompt === 'and that')!.uuid
+    expect(waiting).not.toBe('waiting')
     const draw = (component: string, requestId: string, isExpanded = false) => ($.ui.render as any)({ surface: 'terminal', component, requestId, props: { text: 'x', isExpanded, origin: { kind: 'unclassified' } } })
-    for (const [component, id] of [['AssistantMessage', copy], ['ToolGroup', `collapsed-${copy}`], ['UserMessage', copy], ['ToolUse', 'toolu_kept'], ['ToolResult', 'toolu_kept']]) expect(await draw(component!, id!)).toMatchObject({ props: { display: 'none' } })
+    for (const [component, id] of [['AssistantMessage', copy], ['ToolGroup', `collapsed-${copy}`], ['UserMessage', copy], ['UserMessage', waiting], ['ToolUse', 'toolu_kept'], ['ToolResult', 'toolu_kept']]) expect(await draw(component!, id!)).toMatchObject({ props: { display: 'none' } })
     expect(seen.rendered.filter(p => p.text === 'x')).toEqual([])
     await draw('UserMessage', copy, true)
     await draw('AssistantMessage', 'another')
-    expect(seen.rendered.filter(p => p.text === 'x')).toHaveLength(2)
+    await draw('UserMessage', 'later-file')
+    expect(seen.rendered.filter(p => p.text === 'x')).toHaveLength(3)
     await $.session.load({ id: ID }) // resumed in the same process: nothing stands above the copies
     await draw('AssistantMessage', copy)
-    expect(seen.rendered.filter(p => p.text === 'x')).toHaveLength(3)
+    expect(seen.rendered.filter(p => p.text === 'x')).toHaveLength(4)
   })
 
   test('keeps the conversation drawn in fullscreen while its copies are written, and draws each tool call, which stands there under its copy\'s id', async ($, on) => {

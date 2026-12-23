@@ -41,8 +41,9 @@ export const RECENT_AI_MESSAGES = 10
 export const ANSWERED_TURNS = 2
 // what a block keeps of the user's messages: all of them up to this many in the conversation; past it a range may drop the marginal ones
 export const KEPT_USER_LIMIT = 30
-// the model's one-word reply after a compress call: no content, so never kept
-export const COMPRESS_REPLY = 'Compressed'
+// the model's one-word reply after a compress call: no content, so never kept nor drawn; a word that answers no question of the user's
+export const COMPRESS_REPLY = 'dcp-queued'
+export const isCompressReply = (text: string) => text.trim().replace(/\.$/, '') === COMPRESS_REPLY
 const USER_HEAD = '### User message'
 const AI_HEAD = '### AI message'
 const ITEM_HEAD = '### (?:User message|AI message|Tool: |Saved output: )'
@@ -204,7 +205,7 @@ function savesOf(idx: Index, entry: Entry, index: number, s: number, e: number, 
 
 /** Every item a block keeps and every message, in conversation order: the items of each block, what the user typed, and the model's text,
     one item per assistant message (its text rows share the message id); Claude Code's own placeholder answers are not the model's, and
-    COMPRESS_REPLY says nothing. */
+    the reply to a compress call says nothing. */
 function conversation(rows: readonly Row[], idx: Index): Kept[] {
   const blocks = new Map([...idx.blocks.values()].map(block => [block.row, block]))
   const items: Kept[] = []
@@ -228,9 +229,8 @@ function conversation(rows: readonly Row[], idx: Index): Kept[] {
     }
   })
   for (const message of said.values()) message.text = item(AI_HEAD, message.text.trim())
-  const reply = item(AI_HEAD, COMPRESS_REPLY)
 
-  return items.filter(k => k.text !== reply)
+  return items.filter(k => k.kind !== 'ai' || !isCompressReply(itemBody(k)))
 }
 
 /** The model messages a range keeps: the last RECENT_AI_MESSAGES, and the answers of the last ANSWERED_TURNS turns, a turn's answer being its last

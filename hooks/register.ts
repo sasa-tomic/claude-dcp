@@ -2,7 +2,7 @@ import type { Hook, Register, RenderElement, SessionMessage } from 'claude-code'
 
 import { type Compaction, compactionMessages, isMessage, isResupplied, isTurnRunning, planCompaction, repairPatches } from './apply'
 import { API_REQUEST, claudeDir, commands, exec, run } from './platform'
-import { type CompressArgs, type CompressConfig, type Plan, PlanError, type Queued, UNKNOWN_ID, itemBody, keptOf, keptUserCount, mergeQueue, planCompression } from './compress'
+import { type CompressArgs, type CompressConfig, type Plan, PlanError, type Queued, UNKNOWN_ID, isCompressReply, itemBody, keptOf, keptUserCount, mergeQueue, planCompression } from './compress'
 import { messageRef, tagLine, trailingRef } from './ids'
 import { COMPRESS_TOOL, COMPRESSED_BLOCK_HEADER, type Index, indexRows, tagOf } from './model'
 import { CONTINUE_PROMPT, limitNudge, prunePrompt, queuedResult, stopPrompt, systemPrompt, toolDescription } from './prompts'
@@ -535,7 +535,7 @@ async function compactQueued($: Dollar, config: Config, state: State): Promise<v
 
 /** Repairs the rows after the compaction's boundary, written after byte `size` of the transcript (see repairPatches), once its
     `messages` are all there; a row the session appended after them is repaired too, as a restart would load it after the boundary.
-    Returns the rows the compaction wrote: the boundary's to its last message. */
+    Returns the rows the compaction wrote: from the boundary to its last message's attachments. */
 async function repairTranscript($: Dollar, path: string, size: number, messages: number): Promise<Row[]> {
   const { lines, start, end } = await (async () => {
     for (let attempt = 1; ; attempt++) {
@@ -543,7 +543,11 @@ async function repairTranscript($: Dollar, path: string, size: number, messages:
       const rows = lines.map(line => JSON.parse(line))
       const start = rows.findIndex(isBoundary)
       const last = start < 0 ? [] : rows.slice(start + 1).flatMap((row, i) => (isMessage(row) ? [i] : []))
-      if (last.length >= messages) return { lines, start, end: start + 1 + last[messages - 1] + 1 }
+      if (last.length >= messages) {
+        // the last message's attachments, one of which may be a message that waited, are the compaction's, too
+        const next = rows.findIndex((row, i) => i > start + 1 + last[messages - 1] && row.type !== 'attachment')
+        return { lines, start, end: next < 0 ? rows.length : next }
+      }
       if (attempt === READ_ATTEMPTS) throw new Error(`${path} holds ${start < 0 ? 'no compaction boundary' : `${last.length} of the ${messages} messages of the compaction`} after byte ${size}`)
       await $.clock.sleep(READ_INTERVAL_MS)
     }
@@ -825,6 +829,9 @@ export const register: Register = (on, options) => {
 
   // The compress call and its result are between dcp and the model; one that failed is drawn.
   on('ui.render', { component: ['ToolUse', 'ToolResult'] }, async (_$, e, next) => (e.props.tool === COMPRESS_TOOL && !e.props.isErrored && !e.props.isExpanded ? HIDDEN : next(e)))
+
+  // So is the one-word reply dcp asks for after it.
+  on('ui.render', { component: 'AssistantMessage' }, async (_$, e, next) => (isCompressReply(e.props.text) ? HIDDEN : next(e)))
 
   // A block is stored as a user row, so the terminal would draw all it keeps as one message: fold it to one line, all of it on ctrl+o.
   // The messages it keeps stay drawn under that line, user messages dim as typed input and the agent's as markdown, so the conversation reads on across the fold.
