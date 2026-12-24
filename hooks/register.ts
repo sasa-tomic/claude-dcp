@@ -32,7 +32,9 @@ const READ_ATTEMPTS = 10
 const READ_INTERVAL_MS = 500
 /** The host refuses a prompt submitted from inside a command hook, which holds the turn the prompt would wait for. */
 const SUBMIT_DELAY_MS = 1000
-/** Time for the turn events a `turn.complete` hook held back to come in once it has returned. */
+/** Time for the turn events that dcp's `turn.complete` hook held back to come in once it has returned. Those another plugin's slow hook
+    holds longer are missed: the prompt then waits behind another turn, and the next compaction may be
+    refused once per waiting message, which submits no prompt. */
 const HELD_EVENTS_MS = 200
 /** Where compress calls save tool outputs: beside the transcripts, outside any session folder. */
 const OUTPUTS = 'dcp-outputs'
@@ -922,12 +924,11 @@ export const register: Register = (on, options) => {
     state.turn = newTurn()
     if (turn.stopped) state.unfinished = true
     // beside the other plugins' hooks, not after them: one that never ends would keep the work from going on
-    const settled = before.then(() => settleTurn($, config, state, turn, e))
-    const settling = settled.catch(() => undefined)
+    // what fails in it is reported there
+    const settling = before.then(() => settleTurn($, config, state, turn, e)).catch(() => undefined)
     state.settling = settling
-    // what fails in it is reported there; nothing waits for it
     void settling.then(() => reported($, () => continueWork($, state, settling))).catch(() => undefined)
-    const [result] = await Promise.all([next(e), settled])
+    const [result] = await Promise.all([next(e), settling])
     return result
   })
 }
