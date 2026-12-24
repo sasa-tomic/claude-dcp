@@ -5,7 +5,7 @@ import type { On, SessionMessage } from 'claude-code'
 import { assistantText } from './model'
 import type { Row } from './rows'
 import { Transcript } from './rows.fixture'
-import { parseTranscript, serializeTranscript, sinceBoundary } from './transcript'
+import { conversationRows, serializeTranscript, transcriptReader } from './transcript'
 
 /** Claude Code's compaction, as a plugin above dcp: it hands dcp the conversation's messages, which the world serves at COMPACT_IN, and
     gives what dcp answers to the world at COMPACT_OUT, which writes it after a boundary as Claude Code would. The kit runs a test
@@ -47,6 +47,17 @@ export async function hintTail($: any, seen: { rendered: any[] }): Promise<strin
   await $.ui.render({ surface: 'terminal', component: 'PromptHint', requestId: 'hint', props: { isDraft: false, isWorking: false, hint: '? for shortcuts' } })
   return seen.rendered.at(-1).tail
 }
+/** The rows of a transcript's `text`, those before its boundaries too. */
+const parse = (text: string): Row[] => text.split('\n').filter(line => line !== '').map(line => JSON.parse(line))
+
+/** The transcript as dcp reads it from its start, `text` in one piece. */
+export function readWhole(text: string) {
+  const reader = transcriptReader(SRC)
+  reader.take(text)
+  return reader.end()
+}
+/** The conversation as it stands in a transcript of `rows`. */
+export const conversationOf = (rows: readonly Row[]) => conversationRows(readWhole(serializeTranscript(rows)))
 export const sessionFile = (id: string, kind: 'queue' | 'stats') => `${HOME}/.claude/dcp/${id}.${kind}.json`
 
 /** How many times the tokens a Transcript counts the world's API reports, so a conversation of a few rows weighs as much as a long one. */
@@ -91,7 +102,7 @@ function compacted(rows: readonly Row[], out: readonly SessionMessage[], epoch: 
 export function world(on: On, w: World) {
   const clock = mock.clock(on)
   mock.env(on, { HOME, ...w.env })
-  const seen = { asked: 0, writes: {} as Record<string, string>, toasts: [] as string[], aborts: [] as string[], steps: [] as number[], tools: [] as any[], rendered: [] as any[], prompts: [] as string[], origins: [] as any[], shell: [] as string[][], scripts: [] as string[], commands: [] as string[], reads: [] as string[], compactions: [] as SessionMessage[][], patches: [] as { offset: number; text: string }[] }
+  const seen = { asked: 0, writes: {} as Record<string, string>, toasts: [] as string[], aborts: [] as string[], steps: [] as number[], tools: [] as any[], rendered: [] as any[], prompts: [] as string[], origins: [] as any[], shell: [] as string[][], scripts: [] as string[], commands: [] as string[], reads: [] as number[], reading: 0, compactions: [] as SessionMessage[][], patches: [] as { offset: number; text: string }[] }
   const files = new Map<string, { size: number }>([[SRC, { size: 1 }]])
   if (w.saved) files.set(`${PROJECT}/dcp-outputs/toolu_x.txt`, { size: 1 })
   const texts = new Map(Object.entries(w.texts ?? {}))
@@ -102,13 +113,13 @@ export function world(on: On, w: World) {
   const handOver = async () => {
     seen.asked++
     if (w.skipCompaction !== undefined) return JSON.stringify({ skip: typeof w.skipCompaction === 'string' ? w.skipCompaction : await w.skipCompaction() })
-    return JSON.stringify(sinceBoundary(parseTranscript(transcript(), SRC)).filter(handed).map(asMessage))
+    return JSON.stringify(conversationRows(readWhole(transcript())).filter(handed).map(asMessage))
   }
   const write = (text: string) => {
     const result = JSON.parse(text)
     if (result.skip !== undefined) return
     seen.compactions.push(result.messages)
-    written += serializeTranscript(compacted(sinceBoundary(parseTranscript(transcript(), SRC)), result.messages, seen.compactions.length))
+    written += serializeTranscript(compacted(conversationRows(readWhole(transcript())), result.messages, seen.compactions.length))
     if (seen.compactions.length === 1 && w.appended) written += serializeTranscript(w.appended as Row[])
   }
   on('session.start', (_$, e) => ({ cwd: e.cwd }))
@@ -188,14 +199,20 @@ export function world(on: On, w: World) {
   on('process.spawn', async function* (_$, e) {
     const argv = unixOf(e.argv, e.env, w, seen)
     const path = argv.at(-1)!
-    seen.reads.push(path)
-    expect(argv).toEqual(['grep', '-v', '-e', '^{"type":"api-request', path])
+    expect(argv).toEqual(['tail', '-c', expect.stringMatching(/^\+\d+$/), path])
+    const offset = Number(argv[2]) - 1
+    seen.reads.push(offset)
     expect(e.cwd).toMatch(/\.claude$/) // the session's cwd may be gone
     if (path !== live()) return { value: { code: 2, signal: null } }
-    const text = transcript()
+    const text = ascii(transcript()).slice(offset)
     const middle = Math.floor(text.length / 2) // a piece ends wherever the child's write did, mid-line included
-    for (const piece of [text.slice(0, middle), text.slice(middle)]) if (piece !== '') yield { stream: 'stdout' as const, text: piece }
-    yield { stream: 'stderr' as const, text: 'boom' }
+    seen.reading++
+    try {
+      for (const piece of [text.slice(0, middle), text.slice(middle)]) if (piece !== '') yield { stream: 'stdout' as const, text: piece }
+      yield { stream: 'stderr' as const, text: 'boom' }
+    } finally {
+      seen.reading--
+    }
     return { value: { code: w.readExit ?? 0, signal: null } }
   })
   on('process.run', (_$, e) => {
@@ -232,7 +249,7 @@ export function world(on: On, w: World) {
     return { value: undefined }
   })
   on('process.hookEnv', () => ({ value: w.hookEnv ?? { CLAUDE_PID: '1' } }))
-  return { clock, seen, files, texts, transcript: () => parseTranscript(transcript(), SRC) }
+  return { clock, seen, files, texts, transcript: () => parse(transcript()) }
 }
 
 /** A Windows child as the Unix one doing the same, its script kept in `seen.scripts`; a Unix child as it is. Each must be of its world's platform. */
@@ -248,7 +265,7 @@ function unixOf(argv: readonly string[], env: Record<string, string> | undefined
     ['CreateDirectory', () => ['mkdir', '-p', e.DCP_PATH!]],
     ['$env:DCP_PATHS', () => ['rm', '-rf', '--', ...e.DCP_PATHS!.split('\n')]],
     ['Get-ChildItem', () => ['find', e.DCP_PATH!, '-type', 'f', '-mmin', `+${e.DCP_MINUTES}`, '-delete']],
-    ['ReadLines', () => ['grep', '-v', '-e', `^${e.DCP_SKIP}`, e.DCP_PATH!]],
+    ['OpenStandardOutput', () => ['tail', '-c', `+${Number(e.DCP_OFFSET) + 1}`, e.DCP_PATH!]],
     ['OpenStandardInput', () => ['dd', `of=${e.DCP_PATH}`, `bs=${e.DCP_OFFSET}`, 'seek=1', 'conv=notrunc', 'status=none']],
   ]
   const verb = verbs.find(([word]) => script.includes(word))

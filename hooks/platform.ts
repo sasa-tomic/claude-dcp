@@ -30,6 +30,7 @@ export async function run($: Dollar, child: Child) {
   if (exitCode !== 0) throw new Error(`${child.shown} failed: exit ${exitCode}, ${stderr}`)
 }
 
+/** How the line of one of Claude Code's per-request API logs starts. */
 export const API_REQUEST = '{"type":"api-request'
 
 const unix = (...argv: string[]): Child => ({ argv, env: {}, shown: argv.join(' ') })
@@ -41,8 +42,8 @@ const UNIX = {
   remove: (paths: string[]) => unix('rm', '-rf', '--', ...paths),
   /** Deletes the files under `dir` last written more than `minutes` ago. */
   removeOlder: (dir: string, minutes: number) => unix('find', dir, '-type', 'f', '-mmin', `+${minutes}`, '-delete'),
-  /** Prints `file` without its per-request API log lines. */
-  readTranscript: (file: string) => unix('grep', '-v', '-e', `^${API_REQUEST}`, file),
+  /** Prints `file` from byte `offset` on. */
+  readFrom: (file: string, offset: number) => unix('tail', '-c', `+${offset + 1}`, file),
   /** Writes standard input over `file` from byte `offset` on, in place: the bytes before and after it stay. GNU and uutils dd both
       read `seek` in blocks of `bs`, so one block of `offset` bytes. */
   patchTranscript: (file: string, offset: number) => unix('dd', `of=${file}`, `bs=${offset}`, 'seek=1', 'conv=notrunc', 'status=none'),
@@ -60,7 +61,6 @@ const ps = (exe: string, shown: string, script: string, env: Record<string, stri
   env,
   shown: `powershell ${shown} ${Object.values(env).join(' ')}`,
 })
-const UTF8_OUT = `$w = [IO.StreamWriter]::new([Console]::OpenStandardOutput(), ${UTF8});`
 
 function windows(exe: string): typeof UNIX {
   return {
@@ -68,8 +68,8 @@ function windows(exe: string): typeof UNIX {
     remove: paths => ps(exe, 'remove', 'foreach ($p in $env:DCP_PATHS -split [char]10) { if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force } }', { DCP_PATHS: paths.join('\n') }),
     removeOlder: (dir, minutes) =>
       ps(exe, 'removeOlder', '$cut = (Get-Date).AddMinutes(-[int]$env:DCP_MINUTES); Get-ChildItem -LiteralPath $env:DCP_PATH -File -Recurse -Force | Where-Object { $_.LastWriteTime -lt $cut } | Remove-Item -Force', { DCP_PATH: dir, DCP_MINUTES: String(minutes) }),
-    readTranscript: file =>
-      ps(exe, 'readTranscript', `${UTF8_OUT} foreach ($l in [IO.File]::ReadLines($env:DCP_PATH)) { if (-not $l.StartsWith($env:DCP_SKIP, [StringComparison]::Ordinal)) { $w.Write($l + [char]10) } }; $w.Flush()`, { DCP_PATH: file, DCP_SKIP: API_REQUEST }),
+    readFrom: (file, offset) =>
+      ps(exe, 'readFrom', '$f = [IO.File]::Open($env:DCP_PATH, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::ReadWrite); $f.Seek([long]$env:DCP_OFFSET, [IO.SeekOrigin]::Begin) | Out-Null; $o = [Console]::OpenStandardOutput(); $f.CopyTo($o); $o.Flush(); $f.Close()', { DCP_PATH: file, DCP_OFFSET: String(offset) }),
     patchTranscript: (file, offset) =>
       ps(exe, 'patchTranscript', '$f = [IO.File]::Open($env:DCP_PATH, [IO.FileMode]::Open, [IO.FileAccess]::Write, [IO.FileShare]::ReadWrite); $f.Seek([long]$env:DCP_OFFSET, [IO.SeekOrigin]::Begin) | Out-Null; [Console]::OpenStandardInput().CopyTo($f); $f.Close()', { DCP_PATH: file, DCP_OFFSET: String(offset) }),
   }

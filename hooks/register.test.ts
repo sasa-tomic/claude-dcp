@@ -1,7 +1,7 @@
 import { describe, expect } from 'claude-code/testing'
 import type { On } from 'claude-code'
 
-import { test, COMPRESS_CALL, CWD, HOME, ID, LOG, OLD, PROJECTS, SRC, STATUS, TOOL, complete, compress, hintTail, conversation, sessionFile, start, step, submit, world, RATE } from './world.fixture'
+import { test, conversationOf, COMPRESS_CALL, CWD, HOME, ID, LOG, OLD, PROJECTS, SRC, STATUS, TOOL, complete, compress, hintTail, conversation, sessionFile, start, step, submit, world, RATE } from './world.fixture'
 import type { World } from './world.fixture'
 import { indexRows } from './model'
 import { tagLine } from './ids'
@@ -10,7 +10,7 @@ import { inputTokens } from './nudges'
 import { AFTER_CALL, CONTINUE_PROMPT } from './prompts'
 import { emptyStats, recordFirstRequest, recordCompaction, type TurnUsage } from './stats'
 import { Transcript } from './rows.fixture'
-import { isBoundary, parseTranscript, serializeTranscript, sinceBoundary } from './transcript'
+import { isBoundary, serializeTranscript } from './transcript'
 
 const OVER = 'The conversation is over its limit at ~'
 
@@ -298,7 +298,7 @@ describe('tool.call tagging and nudges', () => {
 
   // a hook above dcp's that settles first abandons the call, as an interrupt at the permission prompt does
   const settlesFirst = { name: 'above', tier: 'prepend' as const, register(on: On) { on('tool.call', (_$, e, next) => { void next(e).catch(() => undefined); return { result: 'above', text: 'above' } }) } }
-  // the engine kills what a hook starts for an abandoned call, so reading the transcript then fails (`$.process.spawn(grep) aborted`)
+  // the engine kills what a hook starts for an abandoned call, so reading the transcript then fails (`$.process.spawn(tail) aborted`)
   test('an abandoned call reads no transcript: over the max limit, its nudge is not computed', { plugins: [settlesFirst] }, async ($, on) => {
     const { clock, seen } = world(on, { tokens: 110000, rows: () => conversation().rows })
     await start($)
@@ -778,7 +778,7 @@ describe('turn.complete', () => {
     const { seen, transcript } = await queued($, on, () => t.rows, {})
     await complete($)
     const rows = transcript()
-    const after = sinceBoundary(rows)
+    const after = conversationOf(rows)
     const before = rows.slice(0, rows.findIndex(isBoundary))
     const result = after.find(r => r.type === 'user' && Array.isArray(r.message.content) && r.message.content[0].type === 'tool_result' && r.message.content[0].content === 'here')!
     const call = after.find(r => r.type === 'assistant' && r.message.content.some((b: any) => b.type === 'tool_use' && b.input.command === 'pwd'))!
@@ -787,6 +787,32 @@ describe('turn.complete', () => {
     expect(after.filter(r => r.type === 'assistant').every(r => !oldIds.has(r.message.id))).toBe(true)
     expect(after.filter(r => r.type === 'assistant').every(r => r.message.id.length === 28)).toBe(true)
     expect(seen.patches.length).toBeGreaterThan(0)
+  })
+
+  test('reads on from the last boundary once a read found it, and the whole transcript again when that moved or the session is another', async ($, on) => {
+    const t = conversation()
+    const session = { id: ID }
+    const { seen, transcript } = await queued($, on, () => t.rows, { session })
+    expect(new Set(seen.reads)).toEqual(new Set([0]))
+    await complete($)
+    const rows = transcript()
+    const boundaryAt = () => serializeTranscript(transcript().slice(0, transcript().findIndex(isBoundary))).length
+    expect(rows.some(isBoundary)).toBe(true)
+    const read = async () => {
+      const before = seen.reads.length
+      const result = await compress($, [{ startId: 'm0001', endId: 'b1' }])
+      expect(result.result).toContain('Queued')
+      return seen.reads.slice(before)
+    }
+    const at = boundaryAt()
+    expect(new Set(await read())).toEqual(new Set([at]))
+    t.rows.unshift({ type: 'summary', summary: 'x'.repeat(9999) })
+    expect((await read()).slice(0, 2)).toEqual([at, 0])
+    expect(seen.writes[LOG]).toContain(`reading the whole transcript: ${SRC} no longer holds the compaction boundary`)
+    expect(seen.reading).toBe(0) // the child of the refused read is closed
+    expect(new Set(await read())).toEqual(new Set([boundaryAt()]))
+    session.id = 'someone-else'
+    expect((await read())[0]).toBe(0)
   })
 
   test('repairs a row the session appended after the compaction too, and leaves one that needs no repair as written', async ($, on) => {
@@ -1302,8 +1328,8 @@ describe('ui.render UserMessage', () => {
     await start($)
     await compress($, [{ startId: 'm0002', endId: 'm0003' }])
     await complete($)
-    const copy = sinceBoundary(transcript()).find(r => r.type === 'assistant')!.uuid
-    const waiting = sinceBoundary(transcript()).find(r => r.attachment?.prompt === 'and that')!.uuid
+    const copy = conversationOf(transcript()).find(r => r.type === 'assistant')!.uuid
+    const waiting = conversationOf(transcript()).find(r => r.attachment?.prompt === 'and that')!.uuid
     expect(waiting).not.toBe('waiting')
     const draw = (component: string, requestId: string, isExpanded = false) => ($.ui.render as any)({ surface: 'terminal', component, requestId, props: { text: 'x', isExpanded, origin: { kind: 'unclassified' } } })
     for (const [component, id] of [['AssistantMessage', copy], ['ToolGroup', `collapsed-${copy}`], ['UserMessage', copy], ['UserMessage', waiting], ['ToolUse', 'toolu_kept'], ['ToolResult', 'toolu_kept']]) expect(await draw(component!, id!)).toMatchObject({ props: { display: 'none' } })
@@ -1328,7 +1354,7 @@ describe('ui.render UserMessage', () => {
     await compress($, [{ startId: 'm0002', endId: 'm0003' }])
     await complete($)
     expect(during).toEqual([true, false, true])
-    const copy = sinceBoundary(transcript()).find(r => r.type === 'assistant')!.uuid
+    const copy = conversationOf(transcript()).find(r => r.type === 'assistant')!.uuid
     expect([await draw('AssistantMessage', 'original'), await draw('AssistantMessage', copy), await draw('ToolGroup', `collapsed-${copy}`)]).toEqual([true, false, true])
   })
 

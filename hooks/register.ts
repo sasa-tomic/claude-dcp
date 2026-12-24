@@ -10,7 +10,7 @@ import { answeredRequests, approxTokens, blockReport, formatTokens, historyRepor
 import { isProtected } from './protected'
 import { applyPrunes, callSignature, markPruned, staleReminders, type StrategyConfig } from './strategies'
 import { emptyStats, hashSignature, isAwaitingFirst, leaveUnmeasured, recordCall, recordCompaction, recordFirstRequest, recordTurn, renderStats, savedTokens, type Stats, type TurnUsage } from './stats'
-import { assertAnswered, assertCurrent, isBoundary, parseTranscript, sinceBoundary, utf8Length } from './transcript'
+import { assertAnswered, assertCurrent, conversationRows, isBoundary, type Known, maxTagRef, MovedError, type Transcript, transcriptReader, utf8Length } from './transcript'
 import type { Row } from './rows'
 
 /** The number of the last message id given out, held by Claude Code: a reload of dcp's code loses its memory while the transcript may
@@ -143,19 +143,41 @@ async function findTranscript($: Dollar, id: string): Promise<string | undefined
   return undefined
 }
 
-// The per-request API logs are a third of a transcript and grow quadratically. A transcript of several MiB exceeds what
-// `$.fs.read` and `$.process.run` copy (4 MiB), so it is streamed through an outside command instead.
-async function readTranscript($: Dollar, path: string): Promise<Row[]> {
-  const { argv, env } = (await commands($)).readTranscript(path)
+/** The transcript as it stands, read from the last compaction's boundary on, where the read before this one found it; a file rewritten
+    since is read whole. It exceeds what `$.fs.read` and `$.process.run` copy (4 MiB), so an outside command streams it. */
+async function readTranscript($: Dollar, state: State, path: string): Promise<Transcript> {
+  const id = await $.session.id()
+  const known = state.known?.id === id ? state.known : undefined
+  let transcript
+  try {
+    transcript = await streamTranscript($, path, known)
+  } catch (err) {
+    if (!(err instanceof MovedError)) throw err
+    state.known = undefined
+    await log($, `reading the whole transcript: ${err.message}`)
+    return readTranscript($, state, path)
+  }
+  const { offset, rows, earlier } = transcript
+  if (rows.length > 0 && isBoundary(rows[0])) state.known = { id, offset, uuid: rows[0].uuid, earlier }
+  return transcript
+}
+
+async function streamTranscript($: Dollar, path: string, known: Known | undefined): Promise<Transcript> {
+  const reader = transcriptReader(path, known)
+  const { argv, env } = (await commands($)).readFrom(path, known?.offset ?? 0)
   const child = $.process.spawn({ argv, env, cwd: await claudeDir($) })
-  let [stdout, stderr] = ['', '']
-  for (let step = await child.next(); ; step = await child.next()) {
-    if (step.done) {
-      if (step.value.code !== 0) throw new Error(`could not read the whole transcript ${path}: exit ${step.value.code}, signal ${step.value.signal}, ${stderr}`)
-      return parseTranscript(stdout, path)
+  let stderr = ''
+  try {
+    for (let step = await child.next(); ; step = await child.next()) {
+      if (step.done) {
+        if (step.value.code !== 0) throw new Error(`could not read the whole transcript ${path}: exit ${step.value.code}, signal ${step.value.signal}, ${stderr}`)
+        return reader.end()
+      }
+      if (step.value.stream === 'stdout') reader.take(step.value.text)
+      else stderr += step.value.text
     }
-    if (step.value.stream === 'stdout') stdout += step.value.text
-    else stderr += step.value.text
+  } finally {
+    await child.return({ code: null, signal: null }) // kills a child whose output the reader refused; nothing once it ended
   }
 }
 
@@ -203,16 +225,16 @@ async function patchTranscript($: Dollar, path: string, offset: number, old: rea
 class LagError extends Error {}
 
 /** The rows of the conversation as it stands: those after the last compaction's boundary, which the compaction wrote again. */
-async function loadTranscript($: Dollar): Promise<{ rows: Row[]; path: string }> {
+async function loadTranscript($: Dollar, state: State): Promise<{ rows: Row[]; path: string }> {
   const id = await $.session.id()
   const path = await findTranscript($, id)
   if (!path) throw new LagError(`no transcript found for session ${id}`)
-  return { rows: sinceBoundary(await readTranscript($, path)), path }
+  return { rows: conversationRows(await readTranscript($, state, path)), path }
 }
 
 /** Waits until the transcript passes `assert`, a check that it caught up with the session: each failure is a lag until the attempts run out. */
-const caughtUp = ($: Dollar, assert: (rows: Row[], path: string) => void) =>
-  readWhen($, (rows, path) => {
+const caughtUp = ($: Dollar, state: State, assert: (rows: Row[], path: string) => void) =>
+  readWhen($, state, (rows, path) => {
     try {
       assert(rows, path)
     } catch (err) {
@@ -221,10 +243,10 @@ const caughtUp = ($: Dollar, assert: (rows: Row[], path: string) => void) =>
   })
 
 /** Reads until `ready` holds (the file is written asynchronously), throwing the last failure after the attempts. */
-async function readWhen<T>($: Dollar, ready: (rows: Row[], path: string) => T): Promise<T> {
+async function readWhen<T>($: Dollar, state: State, ready: (rows: Row[], path: string) => T): Promise<T> {
   for (let attempt = 1; ; attempt++) {
     try {
-      const { rows, path } = await loadTranscript($)
+      const { rows, path } = await loadTranscript($, state)
       return ready(rows, path)
     } catch (err) {
       if (attempt === READ_ATTEMPTS || !(err instanceof LagError)) throw err
@@ -254,7 +276,8 @@ type TurnEnd = { reason: string; answer: string; usage?: TurnUsage }
     `settling`: what dcp does at the turn ends so far: a turn may start and end during it, and only one compaction may run.
     `compacting`: this plugin's own compaction, running, and what its hook applied.
     `copying`: a compaction is being written, so what is drawn now for the first time is its copies; `copies`: the ids of those already written;
-    `drawn`: the ids of the messages drawn outside of that. */
+    `drawn`: the ids of the messages drawn outside of that.
+    `known`: where the last compaction's boundary stands in the transcript of the session `id`. */
 type State = {
   nextRef: number
   seeded: boolean
@@ -269,6 +292,7 @@ type State = {
   copies: Set<string>
   drawn: Set<string>
   status: string | undefined
+  known: (Known & { id: string }) | undefined
 }
 
 const newTurn = (): Turn => ({ running: false, sinceNudge: Infinity, queuedThisTurn: false, applyPending: false, stopped: false, ran: [], ending: false })
@@ -307,11 +331,11 @@ async function figuresStale($: Dollar, rows: readonly Row[]): Promise<boolean> {
 }
 
 /** What the model is to drop, once the conversation is over the max; undefined while it is not, or while its size is unknown. */
-async function excess($: Dollar, config: Config): Promise<{ size: number; target: number; advice: string } | undefined> {
+async function excess($: Dollar, config: Config, state: State): Promise<{ size: number; target: number; advice: string } | undefined> {
   const { context } = await $.session.usage()
   const { min, max } = limits(config, context.window)
   if (context.tokens === undefined || context.tokens <= max) return undefined
-  const { rows } = await loadTranscript($)
+  const { rows } = await loadTranscript($, state)
   if (await figuresStale($, rows)) return undefined
   const scale = tokensPerChar(rows)
   if (scale === undefined) return undefined
@@ -324,7 +348,7 @@ async function excess($: Dollar, config: Config): Promise<{ size: number; target
     compression waits for the next request to apply it. */
 async function computeNudges($: Dollar, config: Config, state: State): Promise<string[]> {
   if (state.turn.sinceNudge < config.nudgeFrequency || state.turn.applyPending) return []
-  const over = await excess($, config)
+  const over = await excess($, config, state)
   if (over === undefined) return []
   state.turn.sinceNudge = 0
 
@@ -344,14 +368,14 @@ async function reported<T>($: Dollar, work: () => Promise<T>): Promise<T> {
 /** What to tell the model when it is about to stop with the conversation over the max; undefined when there is nothing to ask. */
 async function stopReason($: Dollar, config: Config, state: State): Promise<string | undefined> {
   if (state.turn.queuedThisTurn) return undefined
-  const over = await excess($, config)
+  const over = await excess($, config, state)
 
   return over && `${stopPrompt(COMPRESS_TOOL, over.size, over.target)}\n\n${over.advice}`
 }
 
 /** Validates the call against the transcript and queues its ranges for the next compaction, folded into those queued before. */
 async function queueCompress($: Dollar, config: Config, state: State, args: CompressArgs): Promise<string> {
-  const plans = await readWhen($, (rows, path) => {
+  const plans = await readWhen($, state, (rows, path) => {
     try {
       return planCompression(rows, indexRows(rows), args, config, outputsDir(path))
     } catch (err) {
@@ -371,8 +395,8 @@ async function compactAtEnd($: Dollar, config: Config, state: State, turn: Turn,
   const forced = turn.stopped || state.pruning
   state.pruning = false
   if ((await readQueue($, await $.session.id())).length === 0) return
-  await caughtUp($, (rows, path) => (turn.stopped ? assertAnswered(rows, turn.ran, path) : assertCurrent(rows, e.answer, path)))
-  if (!forced && !(await isWorthCompacting($, config))) return
+  await caughtUp($, state, (rows, path) => (turn.stopped ? assertAnswered(rows, turn.ran, path) : assertCurrent(rows, e.answer, path)))
+  if (!forced && !(await isWorthCompacting($, config, state))) return
   await applyQueued($, config, state)
 }
 
@@ -381,7 +405,7 @@ async function compactAtEnd($: Dollar, config: Config, state: State, turn: Turn,
 async function settleTurn($: Dollar, config: Config, state: State, turn: Turn, e: TurnEnd) {
   try {
     await reported($, async () => {
-      await recordTurnStats($, e.usage)
+      await recordTurnStats($, state, e.usage)
       await showStatus($, state)
     })
   } finally {
@@ -459,7 +483,7 @@ type Applied = { draft: Draft; path: string; size: number; before: number; messa
 /** The session.compact hook's answer to this plugin's own compaction: the transcript once it holds every message the engine hands
     over, compacted as the queue and the strategies say. */
 async function answerCompaction($: Dollar, config: Config, state: State, messages: readonly SessionMessage[]) {
-  const { rows, path } = await readWhen($, (rows, path) => {
+  const { rows, path } = await readWhen($, state, (rows, path) => {
     const known = new Set(rows.map(r => r.uuid))
     const missing = messages.filter(m => !known.has(m.handle))
     if (missing.length > 0) throw new LagError(`${path} does not yet hold ${missing.length} of the messages the compaction runs over (${missing[0].handle}…); it lags the session`)
@@ -522,7 +546,7 @@ async function compactQueued($: Dollar, config: Config, state: State): Promise<v
   const { draft, path, size, before, messages } = applied
   // the conversation no longer holds the queue's ranges, whether or not the repair below succeeds
   await writeQueue($, from, [])
-  const written = await repairTranscript($, path, size, messages)
+  const written = await repairTranscript($, state, path, size, messages)
   for (const id of written.flatMap(drawnIds)) state.copies.add(drawnId(id))
   const { plans, pruned, removed, rewritten, scale, idx } = draft
   const gone = idx.calls.filter(c => plans.some(p => c.useRow >= p.s && c.useRow <= p.e) && !isProtected(c.name, c.input, config.protectedTools, config.protectedFilePatterns)).map(c => hashSignature(callSignature(c.name, c.input)))
@@ -536,7 +560,7 @@ async function compactQueued($: Dollar, config: Config, state: State): Promise<v
 /** Repairs the rows after the compaction's boundary, written after byte `size` of the transcript (see repairPatches), once its
     `messages` are all there; a row the session appended after them is repaired too, as a restart would load it after the boundary.
     Returns the rows the compaction wrote: from the boundary to its last message's attachments. */
-async function repairTranscript($: Dollar, path: string, size: number, messages: number): Promise<Row[]> {
+async function repairTranscript($: Dollar, state: State, path: string, size: number, messages: number): Promise<Row[]> {
   const { lines, start, end } = await (async () => {
     for (let attempt = 1; ; attempt++) {
       const lines = await readTail($, path, size)
@@ -553,13 +577,11 @@ async function repairTranscript($: Dollar, path: string, size: number, messages:
     }
   })()
   const boundary = JSON.parse(lines[start]).uuid
-  const all = await readTranscript($, path)
-  const earlier = all.slice(0, all.findIndex(r => r.uuid === boundary))
-  if (earlier.length === all.length) throw new Error(`${path} lost the compaction boundary ${boundary} while it was read`)
-  const before = { uuids: new Set(earlier.map(r => r.uuid).filter(Boolean)), ids: new Set(earlier.flatMap(r => (r.type === 'assistant' && r.message?.id ? [r.message.id] : []))) }
+  const { rows, earlier } = await readTranscript($, state, path)
+  if (rows[0]?.uuid !== boundary) throw new Error(`${path} lost the compaction boundary ${boundary} while it was read`)
   const after = lines.slice(start + 1)
   const fixed = [...after]
-  for (const { line, at, text } of repairPatches(after, before, () => crypto.randomUUID().replaceAll('-', ''))) fixed[line] = fixed[line].slice(0, at) + text + fixed[line].slice(at + text.length)
+  for (const { line, at, text } of repairPatches(after, { uuids: earlier.uuids, ids: earlier.messageIds }, () => crypto.randomUUID().replaceAll('-', ''))) fixed[line] = fixed[line].slice(0, at) + text + fixed[line].slice(at + text.length)
   const offset = size + lines.slice(0, start + 1).reduce((n, line) => n + utf8Length(line) + 1, 0)
   await patchTranscript($, path, offset, after, fixed)
 
@@ -568,8 +590,8 @@ async function repairTranscript($: Dollar, path: string, size: number, messages:
 
 /** Whether the turn should stop before its next request so the queued compressions apply now: the compaction pays.
     Judged on the transcript as it stands, which may lag the latest tool results; they weigh little against the ranges. */
-async function isWorthCompacting($: Dollar, config: Config): Promise<boolean> {
-  const { rows, path } = await loadTranscript($)
+async function isWorthCompacting($: Dollar, config: Config, state: State): Promise<boolean> {
+  const { rows, path } = await loadTranscript($, state)
   return compactionPays($, config, await draftCompaction($, rows, path, config))
 }
 
@@ -579,12 +601,12 @@ const firstRequestAfter = (rows: readonly Row[], stats: Stats): TurnUsage | unde
 
 /** Adds the finished turn to the lineage's stats; a turn that counted nothing (an interrupt, an API error) has no usage.
     The first turn after a compaction also settles what it removed, from its first request. */
-async function recordTurnStats($: Dollar, usage: TurnUsage | undefined) {
+async function recordTurnStats($: Dollar, state: State, usage: TurnUsage | undefined) {
   const { context } = await $.session.usage()
   if (usage === undefined || context.tokens === undefined) return
   const id = await $.session.id()
   const stats = await readStats($, id)
-  const settled = !isAwaitingFirst(stats) ? stats : await readWhen($, rows => {
+  const settled = !isAwaitingFirst(stats) ? stats : await readWhen($, state, rows => {
     const request = firstRequestAfter(rows, stats)
     if (request === undefined) throw new LagError(`no answered request after the ${stats.segments.at(-1)!.copied} rows the compaction wrote`)
     return recordFirstRequest(stats, request)
@@ -655,9 +677,8 @@ async function allocateRef($: Dollar, state: State): Promise<string> {
     const path = await findTranscript($, id)
     if (path) {
       // ids a compaction dropped stay taken: the model may still quote them
-      const rows = await readTranscript($, path)
-      const taken = rows.flatMap(row => [tagOf(row)].filter(ref => ref?.startsWith('m')).map(ref => Number(ref!.slice(1))))
-      state.nextRef = Math.max(state.nextRef, indexRows(sinceBoundary(rows)).maxMessageRef, ...taken)
+      const transcript = await readTranscript($, state, path)
+      state.nextRef = Math.max(state.nextRef, indexRows(conversationRows(transcript)).maxMessageRef, maxTagRef(transcript))
       state.seeded = true
     } else await log($, `no transcript for session ${id} yet: numbering messages from ${state.nextRef + 1}`)
   }
@@ -707,7 +728,7 @@ async function startSession($: Dollar, config: Config, state: State, isInteracti
 
 export const register: Register = (on, options) => {
   const config = options as unknown as Config
-  const state: State = { nextRef: 0, seeded: false, allocating: Promise.resolve(), turn: newTurn(), unfinished: false, settling: Promise.resolve(), compacting: null, pruning: false, active: false, copying: false, copies: new Set(), drawn: new Set(), status: undefined }
+  const state: State = { nextRef: 0, seeded: false, allocating: Promise.resolve(), turn: newTurn(), unfinished: false, settling: Promise.resolve(), compacting: null, pruning: false, active: false, copying: false, copies: new Set(), drawn: new Set(), status: undefined, known: undefined }
 
   on('session.start', async ($, e, next) => {
     await startSession($, config, state, e.isInteractive)
@@ -869,7 +890,7 @@ export const register: Register = (on, options) => {
     if (!state.active || e.agentId !== undefined || !turn.applyPending || state.pruning || turn.ending) return yield* next(e)
     turn.applyPending = false
     // the user may have interrupted the turn meanwhile: it has ended then, and nothing continues it
-    if (!(await reported($, () => isWorthCompacting($, config))) || state.turn !== turn) return yield* next(e)
+    if (!(await reported($, () => isWorthCompacting($, config, state))) || state.turn !== turn) return yield* next(e)
     turn.stopped = true
     try {
       await reported($, () => $.turn.abort({ turnId: e.turnId }))

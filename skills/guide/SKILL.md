@@ -34,7 +34,7 @@ Start with `~/.claude/dcp.log` (last 200 lines; errors also toast). Then the ses
 | `another plugin dropped the prompt dcp submitted` | The one failure that leaves a stopped turn without a prompt to continue it: type one. |
 | `could not repair the transcript` / `expected … once in a transcript row` | The repair after a compaction failed; the live session is fine, a restart may load the compressed range again. The queue is already cleared. |
 | `no transcript found for session X` | No `~/.claude/projects/*/X.jsonl` exists; lookup: `findTranscript` in `hooks/register.ts`. |
-| `could not read the whole transcript` | The outside command that reads it (`readTranscript` in `hooks/platform.ts`: `grep`, or `powershell.exe` on Windows) failed on the file found; its exit status and stderr are in the message. |
+| `could not read the whole transcript` | The outside command that reads it (`readFrom` in `hooks/platform.ts`: `tail`, or `powershell.exe` on Windows) failed on the file found; its exit status and stderr are in the message. |
 | No status line | No model response yet, so no real token figure (the line appears after the first response, or right after a compaction); or a subagent turn. |
 | Tags missing | Subagent turns are untagged by design. Otherwise a hook was skipped: the engine prints a dim transcript line and `claude --debug` has the reason. |
 
