@@ -921,21 +921,13 @@ export const register: Register = (on, options) => {
     const { turn, settling: before } = state
     state.turn = newTurn()
     if (turn.stopped) state.unfinished = true
-    const result = next(e)
-    const settled = (async () => {
-      try {
-        await result
-      } finally {
-        await before
-        if (turn.stopped || !next.signal.aborted) await settleTurn($, config, state, turn, e)
-      }
-    })()
+    // beside the other plugins' hooks, not after them: one that never ends would keep the work from going on
+    const settled = before.then(() => settleTurn($, config, state, turn, e))
     const settling = settled.catch(() => undefined)
     state.settling = settling
     // what fails in it is reported there; nothing waits for it
     void settling.then(() => reported($, () => continueWork($, state, settling))).catch(() => undefined)
-    await settled
-
+    const [result] = await Promise.all([next(e), settled])
     return result
   })
 }
