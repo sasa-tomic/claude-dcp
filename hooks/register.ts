@@ -915,16 +915,21 @@ export const register: Register = (on, options) => {
   })
 
   on('turn.complete', async ($, e, next) => {
-    // closed before anything waits: the next turn may start meanwhile
-    const { turn } = state
-    const isMain = state.active && e.agentId === undefined
-    if (isMain) {
-      state.turn = newTurn()
-      if (turn.stopped) state.unfinished = true
-    }
-    const result = await next(e)
-    if (!isMain || (next.signal.aborted && !turn.stopped)) return result
-    const settled = state.settling.then(() => settleTurn($, config, state, turn, e))
+    if (!state.active || e.agentId !== undefined) return next(e)
+    // closed before anything waits: the next turn may start meanwhile, and the prompt the turn before this one left to submit must see
+    // that this end continues the work now, or it would start a turn before this one's compaction, which is refused then
+    const { turn, settling: before } = state
+    state.turn = newTurn()
+    if (turn.stopped) state.unfinished = true
+    const result = next(e)
+    const settled = (async () => {
+      try {
+        await result
+      } finally {
+        await before
+        if (turn.stopped || !next.signal.aborted) await settleTurn($, config, state, turn, e)
+      }
+    })()
     const settling = settled.catch(() => undefined)
     state.settling = settling
     // what fails in it is reported there; nothing waits for it

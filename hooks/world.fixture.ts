@@ -64,8 +64,8 @@ export const sessionFile = (id: string, kind: 'queue' | 'stats') => `${HOME}/.cl
 export const RATE = 2000
 const weighed = (rows: Row[], rate = RATE): Row[] => rows.map(r => (r.message?.usage && r.message.usage.output_tokens !== 0 && /^u\d{3}$/.test(r.uuid) ? { ...r, message: { ...r.message, usage: Object.fromEntries(Object.entries(r.message.usage).map(([k, v]) => [k, (v as number) * rate])) } } : r))
 
-/** `rows`: the transcript as the session writes it before any compaction; `appended`: what it writes after the first one; `compacting`: runs before a compaction is written.; `submitted`: settles when a submitted prompt enters. */
-export type World = { tokens?: number; appended?: unknown[]; rows: () => unknown[]; exists?: boolean; texts?: Record<string, string>; session?: { id: string }; readExit?: number; writeExit?: number; failing?: string; env?: Record<string, string>; saved?: boolean; folder?: string; memory?: boolean; hookEnv?: Record<string, string>; skipCompaction?: string | (() => Promise<string>); held?: string; rate?: number; compacting?: () => Promise<void>; submitted?: Promise<void> }
+/** `rows`: the transcript as the session writes it before any compaction; `appended`: what it writes after the first one; `compacting`: runs before a compaction is written.; `submitted`: settles when a submitted prompt enters; `completing`: settles when the other plugins' turn.complete hooks are done. */
+export type World = { tokens?: number; appended?: unknown[]; rows: () => unknown[]; exists?: boolean; texts?: Record<string, string>; session?: { id: string }; readExit?: number; writeExit?: number; failing?: string; env?: Record<string, string>; saved?: boolean; folder?: string; memory?: boolean; hookEnv?: Record<string, string>; skipCompaction?: string | (() => Promise<string>); held?: string; rate?: number; compacting?: () => Promise<void>; submitted?: Promise<void>; completing?: Promise<void> }
 
 /** Whether Claude Code hands a session.compact hook the row as a message (2.1.355): not a meta row nor one shown only in the transcript, save a summary. */
 const handed = (row: Row) => (row.type === 'user' || row.type === 'assistant') && row.isMeta !== true && (row.isVisibleInTranscriptOnly !== true || row.isCompactSummary === true)
@@ -131,7 +131,10 @@ export function world(on: On, w: World) {
     seen.rendered.push(e.props)
     return { type: 'engine', ref: 1 } as any
   })
-  on('turn.complete', (_$, e) => ({ text: e.answer }))
+  on('turn.complete', async (_$, e) => {
+    await w.completing
+    return { text: e.answer }
+  })
   on('turn.start', (_$, e) => ({ turnId: e.turnId }))
   on('turn.abort', (_$, e) => {
     seen.aborts.push(e.turnId)

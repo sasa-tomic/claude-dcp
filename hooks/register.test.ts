@@ -595,6 +595,41 @@ describe('mid-turn apply', () => {
     expect(seen.prompts).toEqual([CONTINUE_PROMPT])
   })
 
+  test('a turn whose end other plugins still deal with gets no prompt from the turn before it, which would start a turn before the compaction', async ($, on) => {
+    const t = withCall()
+    const w: World = { tokens: 100, rows: () => t.rows, skipCompaction: TURN_RUNS }
+    const { clock, seen } = world(on, w)
+    await start($)
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
+    await step($)
+    await aborted($)
+    w.skipCompaction = undefined
+    let release = () => {}
+    w.completing = new Promise(resolve => (release = resolve))
+    await step($)
+    const ending = aborted($)
+    await clock.advance(1000)
+    expect(seen.prompts).toEqual([])
+    release()
+    await ending
+    expect(seen.compactions).toHaveLength(1)
+    await clock.advance(1000)
+    expect(seen.prompts).toEqual([CONTINUE_PROMPT])
+  })
+
+  test('another plugin that throws at the turn end keeps neither the compaction nor the prompt from happening', async ($, on) => {
+    const w: World = { tokens: 100, rows: () => withCall().rows }
+    const { clock, seen } = world(on, w)
+    await start($)
+    await compress($, [{ startId: 'm0001', endId: 'm0003' }])
+    await step($)
+    w.completing = Promise.reject(new Error('another plugin'))
+    await expect(aborted($)).rejects.toThrow('another plugin')
+    await clock.advance(1000)
+    expect(seen.compactions).toHaveLength(1)
+    expect(seen.prompts).toEqual([CONTINUE_PROMPT])
+  })
+
   test('a turn that a waiting message starts during the compaction, its start held back until the turn end is dealt with, gets no prompt behind it; its end continues the work', async ($, on) => {
     const { clock, seen } = world(on, { tokens: 100, rows: () => withCall().rows })
     await start($)
